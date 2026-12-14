@@ -541,7 +541,7 @@ test("validates and routes against the real pinned upstream schemas", async () =
   }
 });
 
-test("delegation policy: two runs per turn, fresh context, no resume", async () => {
+test("delegation policy: five runs per turn, fresh context, no resume", async () => {
   const calls = [];
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
@@ -550,12 +550,28 @@ test("delegation policy: two runs per turn, fresh context, no resume", async () 
     op: "run", prompt: "Inspect", description: "inspect", subagent_type: "executor",
     input: JSON.stringify({ inherit_context: true, resume: "agent-9" }),
   }, undefined, undefined, { cwd: "C:/work" });
-  await run();
-  await run();
+  for (let i = 0; i < 5; i++) await run();
   assert.equal(calls[0].params.inherit_context, false);
   assert.equal("resume" in calls[0].params, false);
   await assert.rejects(run(), /dispatch limit/);
   pi.emit("turn_start");
   await run();
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 6);
+});
+
+test("verifier runs are serial: one per turn, forced foreground", async () => {
+  const calls = [];
+  const pi = makePi();
+  createSubagentsFacade(makeFakeUpstream(calls))(pi);
+  const facade = pi.tools[0];
+  const runVerifier = () => facade.execute("call-verifier", {
+    op: "run", prompt: "Verify", description: "verify", subagent_type: "verifier",
+    run_in_background: true,
+  }, undefined, undefined, { cwd: "C:/work" });
+  await runVerifier();
+  assert.equal(calls[0].params.run_in_background, false);
+  await assert.rejects(runVerifier(), /verifier runs are serial/);
+  pi.emit("turn_start");
+  await runVerifier();
+  assert.equal(calls.length, 2);
 });

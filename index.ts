@@ -132,9 +132,13 @@ function prepareFacadeArguments(args: unknown): any {
 
 
 // Delegation policy (merged from the standalone delegation-policy extension):
-// at most one batch of two dispatches per turn, always fresh context. The
-// counter resets on turn_start; the cap is enforced here, not by prompt.
-const MAX_RUNS_PER_TURN = 2;
+// at most five dispatches per turn (matches the orchestrator role's 3-5
+// concurrent tasks), always fresh context. Verifier runs are serial: at most
+// one per turn and always foreground, because the verifier model runs locally
+// and parallel runs contend for the same hardware. Counters reset on
+// turn_start; the caps are enforced here, not by prompt.
+const MAX_RUNS_PER_TURN = 5;
+const MAX_VERIFIER_RUNS_PER_TURN = 1;
 
 export function createSubagentsFacade(
   upstream: UpstreamExtension = subagents,
@@ -143,7 +147,8 @@ export function createSubagentsFacade(
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
     let runsThisTurn = 0;
-    pi.on("turn_start", () => { runsThisTurn = 0; });
+    let verifierRunsThisTurn = 0;
+    pi.on("turn_start", () => { runsThisTurn = 0; verifierRunsThisTurn = 0; });
 
     const parameters = FACADE_PARAMETERS;
 
@@ -155,7 +160,7 @@ export function createSubagentsFacade(
       promptGuidelines: [
         "subagent: op=run requires prompt, description (3-5 words), and subagent_type. Dispatch executor/verifier by task file path only (docs/tasks/<name>.md), not by restating requirements.",
         "subagent: result and steer need agent_id; steer needs message. Direct fields override input.",
-        `subagent: run is foreground by default; run_in_background:true for parallel, then await notifications. If blocked, use op=result with input '{"wait":true}'. Summarize; verify changes.`,
+        `subagent: foreground by default; parallel executors up to ${MAX_RUNS_PER_TURN} runs/turn via run_in_background:true, await notifications. Verifier serial, one/turn. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
       ],
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
@@ -238,7 +243,7 @@ export function createSubagentsFacade(
             throw new Error(`subagent input is invalid JSON: ${message}`);
           }
         }
-        const routedParams = { ...advanced, ...common };
+        const routedParams: Record<string, any> = { ...advanced, ...common };
         if (params.op === "run") {
           routedParams.subagent_type = validateRunType(routedParams.subagent_type);
           validateRunPrompt(routedParams.prompt);
@@ -246,6 +251,8 @@ export function createSubagentsFacade(
           // costing an extra result round-trip. Parallel dispatch opts in with
           // run_in_background: true.
           if (routedParams.run_in_background === undefined) routedParams.run_in_background = false;
+          // Verifier never runs in background: serial local verification.
+          if (routedParams.subagent_type === "verifier") routedParams.run_in_background = false;
           // Fresh context always: the task file is the handoff, parent
           // conversation never leaks into a dispatch. Resume would smuggle
           // prior context back in, so it is stripped too.
@@ -257,7 +264,15 @@ export function createSubagentsFacade(
               "Wait for results, then dispatch the next batch in a later turn.",
             );
           }
+          if (routedParams.subagent_type === "verifier" &&
+              verifierRunsThisTurn >= MAX_VERIFIER_RUNS_PER_TURN) {
+            throw new Error(
+              "verifier runs are serial: at most one verifier per turn. " +
+              "Wait for its result, then dispatch the next verification in a later turn.",
+            );
+          }
           runsThisTurn += 1;
+          if (routedParams.subagent_type === "verifier") verifierRunsThisTurn += 1;
         }
         const validationErrors = [...Value.Errors(target.parameters, routedParams)];
         if (validationErrors.length > 0) {
