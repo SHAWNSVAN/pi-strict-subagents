@@ -1,20 +1,17 @@
 {
-  "name": "@ssk_dev/pi-subagents-lean",
-  "version": "0.26.4",
+  "name": "pi-subagents-lean",
+  "version": "0.27.0",
   "type": "module",
-  "description": "Lean Pi version of @tintinweb/pi-subagents: the full subagent engine behind one compact tool.",
+  "description": "Generic three-layer subagents for Pi (coordinator -> orchestrator -> executor + verifier), file-based handoff, one compact tool. Personal fork of kunkun9527/pi-subagents-lean.",
   "license": "MIT",
-  "publishConfig": {
-    "access": "public"
-  },
-  "author": "kunkun9527",
+  "author": "SHAWNSVAN",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kunkun9527/pi-subagents-lean.git"
+    "url": "git+https://github.com/SHAWNSVAN/pi-subagents-lean.git"
   },
-  "homepage": "https://github.com/kunkun9527/pi-subagents-lean#readme",
+  "homepage": "https://github.com/SHAWNSVAN/pi-subagents-lean#readme",
   "bugs": {
-    "url": "https://github.com/kunkun9527/pi-subagents-lean/issues"
+    "url": "https://github.com/SHAWNSVAN/pi-subagents-lean/issues"
   },
   "keywords": [
     "pi-package",
@@ -25,7 +22,10 @@
   ],
   "files": [
     "index.ts",
+    "agents",
+    "docs",
     "README.md",
+    "README_zh-CN.md",
     "LICENSE"
   ],
   "engines": {
@@ -56,6 +56,12 @@
   "pi": {
     "extensions": [
       "./index.ts"
-    ]
-  }
+    ],
+    "subagents": {
+      "agents": [
+        "./agents"
+      ]
+    }
+  },
+  "private": true
 }

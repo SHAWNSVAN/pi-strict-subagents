@@ -27,13 +27,13 @@ function decorateWithCollapsedDisplay<T extends CollapsedDisplayTool>(tool: T): 
 
 type CapturedTool = ToolDefinition<any, any, any>;
 type UpstreamExtension = (pi: ExtensionAPI) => void;
-type FacadeOperation = "run" | "result" | "steer" | "workflow" | "help";
+type FacadeOperation = "run" | "result" | "steer" | "help";
 
-const SUBAGENT_TYPE_HELP = 'Agent type; op=help with input "run" lists available types.';
+const SUBAGENT_TYPE_HELP = 'Agent type: executor or verifier.';
 const FACADE_PARAMETERS = Type.Object({
   op: Type.Unsafe<FacadeOperation>({
     type: "string",
-    enum: ["run", "result", "steer", "workflow", "help"],
+    enum: ["run", "result", "steer", "help"],
   }),
   prompt: Type.Optional(Type.String({ description: "Task for run." })),
   description: Type.Optional(Type.String({ description: "3-5 word UI label for run." })),
@@ -74,7 +74,47 @@ function renderParams(params: Record<string, unknown>): Record<string, unknown> 
 }
 
 function getToolName(op: unknown): string {
-  return op === "result" ? "get_subagent_result" : op === "steer" ? "steer_subagent" : op === "workflow" ? "SubagentWorkflow" : "Agent";
+  return op === "result" ? "get_subagent_result" : op === "steer" ? "steer_subagent" : "Agent";
+}
+
+// Dispatch by file, not by restating requirements in the prompt: the task/Unit
+// file is the single source of truth, and each layer's context stays small.
+// Short inline dispatches (quick research, a lookup) stay allowed; anything
+// longer must point at a docs/tasks/*.md or docs/units/*.md file and stay
+// close to just that pointer, so a long restatement cannot ride along.
+const MAX_INLINE_PROMPT_CHARS = 280;
+const MAX_PATH_PROMPT_CHARS = 480;
+const HANDOFF_PATH = /(?:^|[\s"'`（(])(?:\.\/)?docs\/(?:tasks|units)\/[^\s"'`）)]+\.md/;
+
+export function validateRunPrompt(prompt: unknown): void {
+  if (typeof prompt !== "string") return; // schema validation reports it
+  const text = prompt.trim();
+  if (text.length <= MAX_INLINE_PROMPT_CHARS) return;
+  if (text.length <= MAX_PATH_PROMPT_CHARS && HANDOFF_PATH.test(text)) return;
+  throw new Error(
+    "subagent run prompt is too long: dispatch by file instead of restating requirements. " +
+    "Write the goal, scope, and acceptance criteria into docs/tasks/<name>.md (or docs/units/<name>.md) " +
+    "and pass only that path, e.g. prompt: \"按 docs/tasks/<name>.md 工作\". " +
+    `Short inline prompts up to ${MAX_INLINE_PROMPT_CHARS} chars are fine for quick lookups.`,
+  );
+}
+
+// Depth is locked structurally, not by prompt: only the two shipped roles may
+// be dispatched. The engine's built-ins (general-purpose can itself delegate,
+// Explore, Plan) and unknown types (which fall back to general-purpose) are
+// rejected here, before the engine sees them.
+const ALLOWED_SUBAGENT_TYPES = new Set(["executor", "verifier"]);
+
+export function validateRunType(subagentType: unknown): string {
+  if (typeof subagentType === "string") {
+    const normalized = subagentType.trim().toLowerCase();
+    if (ALLOWED_SUBAGENT_TYPES.has(normalized)) return normalized;
+  }
+  throw new Error(
+    `subagent_type must be "executor" or "verifier", got ${JSON.stringify(subagentType ?? null)}. ` +
+    "Built-in types (general-purpose, Explore, Plan) are disabled so dispatch depth stays locked: " +
+    "the orchestrator is the main session, executor does the work, verifier checks it.",
+  );
 }
 
 // Models primed on Task-style tools often omit op or pass input as an object; repair only unambiguous cases.
@@ -98,28 +138,17 @@ export function createSubagentsFacade(
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
 
-    const raw = tools.get("Agent")?.parameters?.properties?.subagent_type?.description;
-    const match = typeof raw === "string" ? raw.match(
-      /^The type of specialized agent to use\. Available types: ([\s\S]*)\. Custom agents from [\s\S]* are also available\.$/
-    ) : null;
-    const parameters = Type.Object({
-      ...FACADE_PARAMETERS.properties,
-      subagent_type: Type.Optional(Type.String({
-        description: match
-          ? `Agent types at startup: ${match[1] || "(none)"}.`
-          : SUBAGENT_TYPE_HELP,
-      })),
-    });
+    const parameters = FACADE_PARAMETERS;
 
     const facadeTool: ToolDefinition<typeof FACADE_PARAMETERS, any, any> = {
       name: "subagent",
       label: "Subagent",
-      description: "Run or inspect subagents/workflows through one tool; use help for advanced parameters.",
+      description: "Run or inspect subagents through one tool; use help for advanced parameters.",
       parameters,
       promptGuidelines: [
-        "subagent: op=run requires prompt, description (3-5 words), and subagent_type; use workflow for scripted multi-agent orchestration.",
+        "subagent: op=run requires prompt, description (3-5 words), and subagent_type. Dispatch executor/verifier by task file path only (docs/tasks/<name>.md), not by restating requirements.",
         "subagent: result and steer need agent_id; steer needs message. Direct fields override input.",
-        `subagent: Await background notifications, not sleep/poll. If blocked, use op=result with input '{"wait":true}' (default: non-blocking). Summarize results; verify code changes.`,
+        `subagent: run is foreground by default; run_in_background:true for parallel, then await notifications. If blocked, use op=result with input '{"wait":true}'. Summarize; verify changes.`,
       ],
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
@@ -148,20 +177,36 @@ export function createSubagentsFacade(
       },
       async execute(callId, params, signal, onUpdate, ctx) {
         if (params.op === "help") {
-          const requested = params.input?.trim();
+          // Accept bare "run", JSON {"operation":"run"} / {"op":"run"}, or a
+          // JSON-quoted string; anything else is reported, not silently
+          // downgraded to the generic summary.
+          let requested = params.input?.trim();
+          if (requested?.startsWith("{") || requested?.startsWith('"')) {
+            try {
+              const parsed = JSON.parse(requested) as unknown;
+              requested = typeof parsed === "string"
+                ? parsed
+                : parsed && typeof parsed === "object"
+                  ? String((parsed as Record<string, unknown>).operation
+                      ?? (parsed as Record<string, unknown>).op ?? "")
+                  : "";
+            } catch {
+              requested = "";
+            }
+          }
           const helpToolName = requested === "run"
             ? "Agent"
             : requested === "result"
               ? "get_subagent_result"
               : requested === "steer"
-                ? "steer_subagent"
-                : requested === "workflow"
-                  ? "SubagentWorkflow"
-                  : undefined;
+              ? "steer_subagent"
+              : undefined;
           const helpTool = helpToolName ? tools.get(helpToolName) : undefined;
           const text = helpTool
             ? `${requested} -> ${helpToolName}\n\n${helpTool.description ?? ""}\n\nParameters:\n${JSON.stringify(helpTool.parameters, null, 2)}`
-            : "Subagent operations: run, result, steer, workflow. Use op=help with input set to one operation for its complete parameters.";
+            : params.input
+              ? `Unrecognized help input ${JSON.stringify(params.input)}. Use op=help with input "run", "result", or "steer" (JSON {"operation":"run"} also works).`
+              : "Subagent operations: run, result, steer. Use op=help with input set to one operation for its complete parameters.";
           return { content: [{ type: "text", text }], details: {} };
         }
         const toolName = getToolName(params.op);
@@ -187,6 +232,14 @@ export function createSubagentsFacade(
           }
         }
         const routedParams = { ...advanced, ...common };
+        if (params.op === "run") {
+          routedParams.subagent_type = validateRunType(routedParams.subagent_type);
+          validateRunPrompt(routedParams.prompt);
+          // Default to foreground: one-shot dispatch returns inline instead of
+          // costing an extra result round-trip. Parallel dispatch opts in with
+          // run_in_background: true.
+          if (routedParams.run_in_background === undefined) routedParams.run_in_background = false;
+        }
         const validationErrors = [...Value.Errors(target.parameters, routedParams)];
         if (validationErrors.length > 0) {
           const summary = validationErrors

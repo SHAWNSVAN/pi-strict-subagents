@@ -3,7 +3,6 @@ node_modules/
 *.backup
 .npm/
 .pi/
-agents/
 .env
 .env.*
 !.env.example

@@ -91,7 +91,7 @@ test("registers one subagent facade over the upstream tools", () => {
 
   assert.deepEqual(pi.tools.map((tool) => tool.name), ["subagent"]);
   assert.deepEqual(pi.tools[0].parameters.required, ["op"]);
-  assert.deepEqual(pi.tools[0].parameters.properties.op.enum, ["run", "result", "steer", "workflow", "help"]);
+  assert.deepEqual(pi.tools[0].parameters.properties.op.enum, ["run", "result", "steer", "help"]);
 });
 
 test("uses enabled names from real pinned upstream initialization", () => {
@@ -119,7 +119,7 @@ test("uses enabled names from real pinned upstream initialization", () => {
       createSubagentsFacade()(pi);
       assert.deepEqual(pi.tools.map((tool) => tool.name), ["subagent"]);
       assert.equal(pi.tools[0].parameters.properties.subagent_type.description,
-        `Agent types at startup: ${enabled.join(", ")}.`);
+        "Agent type: executor or verifier.");
       assert.deepEqual(pi.tools[0].parameters.required, ["op"]);
     }
     for (const [index, name] of enabled.entries()) {
@@ -129,7 +129,7 @@ test("uses enabled names from real pinned upstream initialization", () => {
     const emptyPi = makePi();
     createSubagentsFacade()(emptyPi);
     assert.equal(emptyPi.tools[0].parameters.properties.subagent_type.description,
-      "Agent types at startup: (none).");
+      "Agent type: executor or verifier.");
   } finally {
     process.chdir(cwd);
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -138,28 +138,30 @@ test("uses enabled names from real pinned upstream initialization", () => {
   }
 });
 
-test("falls back on missing or changed upstream format without sharing schemas", () => {
-  const fallback = 'Agent type; op=help with input "run" lists available types.';
-  const schemas = [];
-  for (const description of [
-    "The type of specialized agent to use. Available types: General. Custom agents from test are also available.",
-    undefined,
-    "Updated upstream format: Oracle",
-  ]) {
-    const pi = makePi();
-    createSubagentsFacade((capture) => makeFakeUpstream()({
-      registerTool(tool) {
-        if (tool.name === "Agent") tool.parameters.properties.subagent_type.description = description;
-        capture.registerTool(tool);
-      },
-    }))(pi);
-    schemas.push(pi.tools[0].parameters);
+test("subagent_type description lists only executor and verifier", () => {
+  const pi = makePi();
+  createSubagentsFacade(makeFakeUpstream())(pi);
+  assert.equal(pi.tools[0].parameters.properties.subagent_type.description,
+    "Agent type: executor or verifier.");
+});
+
+test("run rejects non-whitelisted subagent types before the engine", async () => {
+  const calls = [];
+  const pi = makePi();
+  createSubagentsFacade(makeFakeUpstream(calls))(pi);
+  const facade = pi.tools[0];
+  for (const subagent_type of ["general-purpose", "Explore", "Plan", "orchestrator", "unknown", undefined]) {
+    await assert.rejects(
+      facade.execute("call-x", { op: "run", prompt: "Inspect", description: "inspect", subagent_type },
+        undefined, undefined, { cwd: "C:/work" }),
+      /must be "executor" or "verifier"/,
+    );
   }
-  assert.equal(schemas[0].properties.subagent_type.description, "Agent types at startup: General.");
-  assert.equal(schemas[1].properties.subagent_type.description, fallback);
-  assert.equal(schemas[2].properties.subagent_type.description, fallback);
-  assert.notEqual(schemas[0], schemas[1]);
-  assert.notEqual(schemas[0].properties.subagent_type, schemas[1].properties.subagent_type);
+  assert.deepEqual(calls, []);
+  // case-insensitive, normalized to canonical lowercase
+  await facade.execute("call-ok", { op: "run", prompt: "Inspect", description: "inspect", subagent_type: "Verifier" },
+    undefined, undefined, { cwd: "C:/work" });
+  assert.equal(calls[0].params.subagent_type, "verifier");
 });
 
 test("run forwards common fields and the complete execution context to Agent", async () => {
@@ -177,7 +179,7 @@ test("run forwards common fields and the complete execution context to Agent", a
       op: "run",
       prompt: "Inspect the parser",
       description: "inspect parser",
-      subagent_type: "Explore",
+      subagent_type: "executor",
       run_in_background: true,
     },
     signal,
@@ -191,7 +193,7 @@ test("run forwards common fields and the complete execution context to Agent", a
     params: {
       prompt: "Inspect the parser",
       description: "inspect parser",
-      subagent_type: "Explore",
+      subagent_type: "executor",
       run_in_background: true,
     },
     signal,
@@ -212,7 +214,7 @@ test("run merges advanced JSON while direct common fields take precedence", asyn
       op: "run",
       prompt: "Use the direct prompt",
       description: "advanced run",
-      subagent_type: "general-purpose",
+      subagent_type: "executor",
       input: JSON.stringify({
         prompt: "Ignore this prompt",
         model: "openai-codex/gpt-5.6-sol",
@@ -235,7 +237,8 @@ test("run merges advanced JSON while direct common fields take precedence", asyn
     isolation: "worktree",
     schedule: "+5m",
     description: "advanced run",
-    subagent_type: "general-purpose",
+    subagent_type: "executor",
+    run_in_background: false,
   });
 });
 
@@ -245,7 +248,7 @@ test("prepareArguments infers an omitted op only from unambiguous fields", async
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
   const facade = pi.tools[0];
   const cases = [
-    [{ prompt: "Inspect", description: "inspect parser", subagent_type: "Explore" }, "run", "Agent"],
+    [{ prompt: "Inspect", description: "inspect parser", subagent_type: "executor" }, "run", "Agent"],
     [{ agent_id: "agent-1" }, "result", "get_subagent_result"],
     [{ agent_id: "agent-1", message: "Stop" }, "steer", "steer_subagent"],
   ];
@@ -256,12 +259,12 @@ test("prepareArguments infers an omitted op only from unambiguous fields", async
     assert.ok(Value.Check(facade.parameters, prepared));
     await facade.execute(`call-${op}`, prepared, undefined, undefined, { cwd: "C:/work" });
     assert.equal(calls.at(-1).name, toolName);
-    assert.deepEqual(calls.at(-1).params, raw);
+    assert.deepEqual(calls.at(-1).params, op === "run" ? { ...raw, run_in_background: false } : raw);
   }
 
   const explicit = { op: "help", prompt: "Inspect" };
   assert.equal(facade.prepareArguments(explicit), explicit);
-  for (const ambiguous of [{}, { message: "Stop" }, { input: "{}" }, { prompt: "Inspect", agent_id: "agent-1" }, { subagent_type: "Explore", agent_id: "agent-1", message: "Go" }]) {
+  for (const ambiguous of [{}, { message: "Stop" }, { input: "{}" }, { prompt: "Inspect", agent_id: "agent-1" }, { subagent_type: "executor", agent_id: "agent-1", message: "Go" }]) {
     assert.equal(facade.prepareArguments(ambiguous), ambiguous);
     assert.equal(Value.Check(facade.parameters, ambiguous), false);
   }
@@ -339,22 +342,67 @@ test("result and steer route to their original tools", async () => {
   ]);
 });
 
-test("workflow routes JSON input to the upstream workflow tool", async () => {
+test("workflow operation is not exposed", async () => {
   const calls = [];
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
-  const script = "export const meta = { name: 'batch', description: 'Run batch' };";
+  const facade = pi.tools[0];
+  assert.equal(Value.Check(facade.parameters, { op: "workflow", input: "{}" }), false);
+  const help = await facade.execute("call-help-workflow", { op: "help", input: "workflow" }, undefined, undefined, { cwd: "C:/work" });
+  assert.doesNotMatch(help.content[0].text, /SubagentWorkflow/);
+  assert.match(help.content[0].text, /Unrecognized help input/);
+  for (const input of ['{"operation":"run"}', '{"op":"run"}', '"run"']) {
+    const jsonHelp = await facade.execute("call-help-json", { op: "help", input }, undefined, undefined, { cwd: "C:/work" });
+    assert.match(jsonHelp.content[0].text, /run -> Agent/);
+  }
+  assert.equal(calls.length, 0);
+});
 
-  await pi.tools[0].execute(
-    "call-workflow",
-    { op: "workflow", input: JSON.stringify({ script, args: { batch: 2 } }) },
-    undefined,
-    undefined,
-    { cwd: "C:/work" },
-  );
+test("run prompt validation enforces dispatch by file for long prompts", async () => {
+  const calls = [];
+  const pi = makePi();
+  createSubagentsFacade(makeFakeUpstream(calls))(pi);
+  const facade = pi.tools[0];
+  const run = (prompt) => facade.execute("call-prompt", {
+    op: "run", prompt, description: "dispatch task", subagent_type: "executor",
+  }, undefined, undefined, { cwd: "C:/work" });
 
-  assert.deepEqual(calls[0].name, "SubagentWorkflow");
-  assert.deepEqual(calls[0].params, { script, args: { batch: 2 } });
+  // Short inline office/research dispatches stay allowed.
+  await run("调研一下竞品定价并汇总成表");
+  // Long dispatch by task/Unit file path is allowed.
+  await run("按 docs/tasks/竞品调研.md 工作。" + "背景见任务文件。".repeat(20));
+  await run("按 docs/units/季度汇报.md 工作");
+  assert.equal(calls.length, 3);
+
+  // Long restated requirements without a handoff path are rejected.
+  await assert.rejects(run("目标是完成季度汇报，范围包括……".repeat(30)), /dispatch by file/);
+  // A path does not license a long restatement riding along.
+  await assert.rejects(run("按 docs/tasks/x.md 工作。" + "另外还要注意很多细节。".repeat(60)), /dispatch by file/);
+  assert.equal(calls.length, 3);
+});
+
+test("package ships executor and verifier agents", async () => {
+  const { readFileSync, existsSync } = await import("node:fs");
+  const root = new URL("../", import.meta.url);
+  const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+  assert.deepEqual(pkg.pi.subagents.agents, ["./agents"]);
+  assert.ok(pkg.files.includes("agents"));
+  const read = (name) => readFileSync(new URL(`agents/${name}.md`, root), "utf8");
+  const executor = read("executor");
+  const verifier = read("verifier");
+  assert.equal(existsSync(new URL("agents/orchestrator.md", root)), false);
+  assert.match(executor, /allowed_subagents: none/);
+  assert.match(verifier, /allowed_subagents: none/);
+  assert.match(verifier, /tools: read, grep, find, ls/);
+  for (const text of [executor, verifier]) {
+    assert.doesNotMatch(text, /^model:/m);
+    assert.match(text, /isolation: off/);
+  }
+  for (const rel of ["docs/roles/coordinator.md", "docs/roles/orchestrator.md",
+    "docs/roles/executor.md", "docs/roles/verifier.md",
+    "docs/units/_template.md", "docs/tasks/_template.md"]) {
+    assert.ok(existsSync(new URL(rel, root)), rel);
+  }
 });
 
 
@@ -386,7 +434,7 @@ test("rejects parameters that fail the hidden original schema", async () => {
   await assert.rejects(
     pi.tools[0].execute(
       "call-invalid",
-      { op: "run", prompt: "Missing required fields" },
+      { op: "run", prompt: "Missing required fields", subagent_type: "executor" },
       undefined,
       undefined,
       { cwd: "C:/work" },
@@ -429,7 +477,7 @@ test("run delegates call and result rendering to the original Agent tool", () =>
     op: "run",
     prompt: "Inspect",
     description: "inspect code",
-    subagent_type: "Explore",
+    subagent_type: "executor",
   };
   const theme = { fg: () => "" };
   const context = { args, isPartial: false, isError: false };
@@ -442,7 +490,7 @@ test("run delegates call and result rendering to the original Agent tool", () =>
   assert.deepEqual(callView.args, {
     prompt: "Inspect",
     description: "inspect code",
-    subagent_type: "Explore",
+    subagent_type: "executor",
   });
   assert.equal(resultView.name, "Agent");
   assert.deepEqual(resultView.context.args, callView.args);
@@ -471,15 +519,14 @@ test("validates and routes against the real pinned upstream schemas", async () =
     createSubagentsFacade(stubExecute)(pi);
     const facade = pi.tools[0];
     const run = (op, params) => facade.execute(op, { op, ...params }, undefined, undefined, { cwd: root });
-    await run("run", { prompt: "p", description: "d", subagent_type: "General" });
+    await run("run", { prompt: "p", description: "d", subagent_type: "executor" });
     await run("result", { agent_id: "a", input: JSON.stringify({ wait: true }) });
     await run("steer", { agent_id: "a", message: "m" });
-    await run("workflow", { input: JSON.stringify({ script: "return 1" }) });
     assert.deepEqual(calls.map((call) => call.name),
-      ["Agent", "get_subagent_result", "steer_subagent", "SubagentWorkflow"]);
+      ["Agent", "get_subagent_result", "steer_subagent"]);
     assert.equal(calls[1].params.wait, true);
-    await assert.rejects(run("run", { prompt: "p" }), /subagent run parameters are invalid.*description/s);
-    assert.equal(calls.length, 4);
+    await assert.rejects(run("run", { prompt: "p", subagent_type: "executor" }), /subagent run parameters are invalid.*description/s);
+    assert.equal(calls.length, 3);
   } finally {
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousDir;
