@@ -541,7 +541,7 @@ test("validates and routes against the real pinned upstream schemas", async () =
   }
 });
 
-test("delegation policy: five runs per turn, fresh context, no resume", async () => {
+test("delegation policy: fresh context, no resume, foreground runs free their slot", async () => {
   const calls = [];
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
@@ -550,16 +550,13 @@ test("delegation policy: five runs per turn, fresh context, no resume", async ()
     op: "run", prompt: "Inspect", description: "inspect", subagent_type: "executor",
     input: JSON.stringify({ inherit_context: true, resume: "agent-9" }),
   }, undefined, undefined, { cwd: "C:/work" });
-  for (let i = 0; i < 5; i++) await run();
+  for (let i = 0; i < 6; i++) await run();
   assert.equal(calls[0].params.inherit_context, false);
   assert.equal("resume" in calls[0].params, false);
-  await assert.rejects(run(), /dispatch limit/);
-  pi.emit("turn_start");
-  await run();
   assert.equal(calls.length, 6);
 });
 
-test("verifier runs are serial: one per turn, forced foreground", async () => {
+test("verifier runs are serial: forced foreground, slot freed on completion", async () => {
   const calls = [];
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
@@ -570,8 +567,71 @@ test("verifier runs are serial: one per turn, forced foreground", async () => {
   }, undefined, undefined, { cwd: "C:/work" });
   await runVerifier();
   assert.equal(calls[0].params.run_in_background, false);
-  await assert.rejects(runVerifier(), /verifier runs are serial/);
-  pi.emit("turn_start");
   await runVerifier();
   assert.equal(calls.length, 2);
+});
+
+test("concurrency cap counts active background executors across turns", async () => {
+  const calls = [];
+  let seq = 0;
+  const upstream = (pi) => {
+    for (const name of ["Agent", "get_subagent_result", "steer_subagent", "SubagentWorkflow"]) {
+      pi.registerTool({
+        name,
+        description: name,
+        parameters: name === "Agent"
+          ? Type.Object({ prompt: Type.String(), description: Type.String(), subagent_type: Type.String() })
+          : Type.Object({ agent_id: Type.String() }),
+        async execute(callId, params) {
+          calls.push({ name, params });
+          return name === "Agent"
+            ? { content: [{ type: "text", text: "bg" }], details: { agentId: `agent-${++seq}`, status: "background" } }
+            : { content: [{ type: "text", text: "done" }], details: { status: "completed" } };
+        },
+      });
+    }
+  };
+  const pi = makePi();
+  createSubagentsFacade(upstream)(pi);
+  const facade = pi.tools[0];
+  const runBg = () => facade.execute(`call-${seq}`, {
+    op: "run", prompt: "Inspect", description: "inspect", subagent_type: "executor",
+    run_in_background: true,
+  }, undefined, undefined, { cwd: "C:/work" });
+  for (let i = 0; i < 2; i++) await runBg();
+  pi.emit("turn_start");
+  await assert.rejects(runBg(), /concurrency limit/);
+  pi.emit("before_agent_start", { prompt: "<task-notification><task-id>agent-1</task-id></task-notification>" });
+  await runBg();
+  await assert.rejects(runBg(), /concurrency limit/);
+  await facade.execute("call-result", { op: "result", agent_id: "agent-2" },
+    undefined, undefined, { cwd: "C:/work" });
+  await runBg();
+});
+
+test("concurrency caps are configurable", async () => {
+  let seq = 0;
+  const upstream = (pi) => {
+    for (const name of ["Agent", "get_subagent_result", "steer_subagent", "SubagentWorkflow"]) {
+      pi.registerTool({
+        name,
+        description: name,
+        parameters: name === "Agent"
+          ? Type.Object({ prompt: Type.String(), description: Type.String(), subagent_type: Type.String() })
+          : Type.Object({ agent_id: Type.String() }),
+        async execute() {
+          return { content: [{ type: "text", text: "bg" }], details: { agentId: `agent-${++seq}` } };
+        },
+      });
+    }
+  };
+  const pi = makePi();
+  createSubagentsFacade(upstream, { maxActiveExecutors: 3 })(pi);
+  const facade = pi.tools[0];
+  const runBg = () => facade.execute(`call-${seq}`, {
+    op: "run", prompt: "Inspect", description: "inspect", subagent_type: "executor",
+    run_in_background: true,
+  }, undefined, undefined, { cwd: "C:/work" });
+  for (let i = 0; i < 3; i++) await runBg();
+  await assert.rejects(runBg(), /concurrency limit/);
 });

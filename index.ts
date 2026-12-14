@@ -5,6 +5,9 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import subagents from "@tintinweb/pi-subagents/src/index.ts";
 import { Text } from "@earendil-works/pi-tui";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 const COLLAPSED_DISPLAY_SERVICE = Symbol.for(
   "@local/pi-collapsed-tools.display-service.v1",
 );
@@ -132,23 +135,56 @@ function prepareFacadeArguments(args: unknown): any {
 
 
 // Delegation policy (merged from the standalone delegation-policy extension):
-// at most five dispatches per turn (matches the orchestrator role's 3-5
-// concurrent tasks), always fresh context. Verifier runs are serial: at most
-// one per turn and always foreground, because the verifier model runs locally
-// and parallel runs contend for the same hardware. Counters reset on
-// turn_start; the caps are enforced here, not by prompt.
-const MAX_RUNS_PER_TURN = 5;
-const MAX_VERIFIER_RUNS_PER_TURN = 1;
+// concurrency caps, not per-turn caps. Defaults are conservative for a
+// laptop also running a local verifier model: two executors, one verifier
+// (always foreground). Override in ~/.pi/agent/pi-subagents-lean.json:
+// {"maxActiveExecutors": 2, "maxActiveVerifiers": 1} (reload Pi to apply).
+// Active background runs are tracked by agent id and released on their
+// completion notification or a result lookup; caps are enforced here, not
+// by prompt. Always fresh context; resume is stripped.
+export interface SubagentsLeanConfig {
+  maxActiveExecutors?: number;
+  maxActiveVerifiers?: number;
+}
+
+function clampCap(value: unknown, fallback: number): number {
+  const n = typeof value === "number" ? Math.floor(value) : NaN;
+  return Number.isFinite(n) && n >= 1 && n <= 16 ? n : fallback;
+}
+
+function loadConfig(): Required<SubagentsLeanConfig> {
+  let file: SubagentsLeanConfig = {};
+  try {
+    file = JSON.parse(readFileSync(
+      join(homedir(), ".pi", "agent", "pi-subagents-lean.json"), "utf8",
+    )) as SubagentsLeanConfig;
+  } catch { /* no config file: defaults */ }
+  return {
+    maxActiveExecutors: clampCap(file.maxActiveExecutors, 2),
+    maxActiveVerifiers: clampCap(file.maxActiveVerifiers, 1),
+  };
+}
 
 export function createSubagentsFacade(
   upstream: UpstreamExtension = subagents,
+  config: SubagentsLeanConfig = loadConfig(),
 ): (pi: ExtensionAPI) => void {
+  const maxActiveExecutors = clampCap(config.maxActiveExecutors, 2);
+  const maxActiveVerifiers = clampCap(config.maxActiveVerifiers, 1);
   return (pi: ExtensionAPI): void => {
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
-    let runsThisTurn = 0;
-    let verifierRunsThisTurn = 0;
-    pi.on("turn_start", () => { runsThisTurn = 0; verifierRunsThisTurn = 0; });
+    const active = new Map<string, string>(); // agent id (or placeholder) -> subagent_type
+    const activeCount = (type: string) =>
+      [...active.values()].filter((t) => t === type).length;
+    pi.on("before_agent_start", (event) => {
+      // Completion notifications arrive as a user-turn prompt carrying
+      // <task-id>...</task-id>; release those slots.
+      const prompt = "prompt" in event ? event.prompt : "";
+      for (const match of prompt.matchAll(/<task-id>([^<]+)<\/task-id>/g)) {
+        active.delete(match[1]);
+      }
+    });
 
     const parameters = FACADE_PARAMETERS;
 
@@ -160,7 +196,7 @@ export function createSubagentsFacade(
       promptGuidelines: [
         "subagent: op=run requires prompt, description (3-5 words), and subagent_type. Dispatch executor/verifier by task file path only (docs/tasks/<name>.md), not by restating requirements.",
         "subagent: result and steer need agent_id; steer needs message. Direct fields override input.",
-        `subagent: foreground by default; parallel executors up to ${MAX_RUNS_PER_TURN} runs/turn via run_in_background:true, await notifications. Verifier serial, one/turn. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
+        `subagent: foreground by default; parallel executors up to ${maxActiveExecutors} active via run_in_background:true, await notifications. Verifier serial, one active. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
       ],
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
@@ -258,21 +294,18 @@ export function createSubagentsFacade(
           // prior context back in, so it is stripped too.
           routedParams.inherit_context = false;
           delete routedParams.resume;
-          if (runsThisTurn >= MAX_RUNS_PER_TURN) {
+          const cap = routedParams.subagent_type === "verifier"
+            ? maxActiveVerifiers
+            : maxActiveExecutors;
+          if (activeCount(routedParams.subagent_type) >= cap) {
             throw new Error(
-              `subagent dispatch limit: at most ${MAX_RUNS_PER_TURN} runs per turn. ` +
-              "Wait for results, then dispatch the next batch in a later turn.",
+              routedParams.subagent_type === "verifier"
+                ? "verifier runs are serial: one verifier is already active. " +
+                  "Wait for its result before dispatching the next verification."
+                : `subagent concurrency limit: ${cap} executors already active. ` +
+                  "Wait for one to finish before dispatching more.",
             );
           }
-          if (routedParams.subagent_type === "verifier" &&
-              verifierRunsThisTurn >= MAX_VERIFIER_RUNS_PER_TURN) {
-            throw new Error(
-              "verifier runs are serial: at most one verifier per turn. " +
-              "Wait for its result, then dispatch the next verification in a later turn.",
-            );
-          }
-          runsThisTurn += 1;
-          if (routedParams.subagent_type === "verifier") verifierRunsThisTurn += 1;
         }
         const validationErrors = [...Value.Errors(target.parameters, routedParams)];
         if (validationErrors.length > 0) {
@@ -281,7 +314,32 @@ export function createSubagentsFacade(
             .join("; ");
           throw new Error(`subagent ${params.op} parameters are invalid: ${summary}`);
         }
-        return target.execute(callId, routedParams, signal, onUpdate, ctx);
+        if (params.op !== "run") {
+          const result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
+          if (params.op === "result" && routedParams.agent_id &&
+              result?.details?.status !== "running" &&
+              result?.details?.status !== "background") {
+            active.delete(routedParams.agent_id);
+          }
+          return result;
+        }
+        // Reserve the slot before dispatch so parallel calls in one message
+        // cannot race past the cap; swap the placeholder for the real agent
+        // id once a background run reports it.
+        const placeholder = `pending:${callId}`;
+        active.set(placeholder, routedParams.subagent_type);
+        try {
+          const result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
+          active.delete(placeholder);
+          const agentId = result?.details?.agentId;
+          if (routedParams.run_in_background && agentId) {
+            active.set(agentId, routedParams.subagent_type);
+          }
+          return result;
+        } catch (error) {
+          active.delete(placeholder);
+          throw error;
+        }
       },
     };
     pi.registerTool(decorateWithCollapsedDisplay(facadeTool));

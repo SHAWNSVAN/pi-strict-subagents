@@ -32,12 +32,12 @@ Copy `docs/roles/`, `docs/units/_template.md`, and `docs/tasks/_template.md` int
 - Removed the `workflow` operation; the engine's scripted orchestration is not exposed. `run` / `result` / `steer` / `help` and forgiving arguments are kept.
 - Ships the `executor` / `verifier` agents above (the orchestrator is the main session, so it needs no agent definition) via `pi.subagents.agents`.
 - Run-prompt path validation as described above.
-- `subagent_type` whitelist: only `executor` / `verifier` (case-insensitive, normalized). The engine's built-ins (general-purpose, Explore, Plan) and unknown types are rejected in the facade before the engine sees them — no fallback to general-purpose, so dispatch depth is locked in code, not by prompt.
-- `run` is foreground by default (result inline); parallel dispatch opts in with `run_in_background: true`.
-- `help` accepts a bare operation (`"run"`) or JSON (`{"operation":"run"}`); unrecognized input is reported instead of silently downgraded to the generic summary.
-- Role rules: task-file constraints override role defaults (a read-only task reports inline instead of filling the handoff section); the executor records a workspace baseline first and the verifier judges only changes added on top of it, so a pre-existing dirty tree is not the executor's fault.
-- Delegation policy merged into the facade: at most two dispatches per turn, always fresh context (`inherit_context` forced off, `resume` stripped) — the task file is the only handoff.
+- Dispatch whitelist: only `executor` / `verifier` may run; built-in types and unknown types (which fall back to general-purpose) are rejected in the facade, so depth is locked structurally.
+- `run` defaults to foreground; parallel dispatch opts in with `run_in_background: true`.
+- Delegation policy merged into the facade: concurrency caps (default 2 active executors, 1 verifier forced foreground; override in `~/.pi/agent/pi-subagents-lean.json` via `maxActiveExecutors` / `maxActiveVerifiers`, reload to apply), always fresh context (`inherit_context` forced off, `resume` stripped) — the task file is the only handoff.
 - Executor cannot call `ask_user_question`; questions go back through the task file / final message.
+- Task constraints override role defaults; executor records a workspace baseline and the verifier judges only new changes against it.
+- `help` accepts `{"operation":"run"}` JSON and reports unrecognized input instead of silently downgrading.
 - Generic verifier guard: `docs/scripts/verifier-guard.sh` refuses to launch a verifier in a writable workspace — filesystem-level, harness-agnostic, no per-device plugin.
 - Slimmed docs; everything else is upstream's — see the upstream READMEs.
 

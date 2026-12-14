@@ -32,12 +32,12 @@ npm ci && pi install .
 - 删除 `workflow` 操作，不暴露引擎的脚本编排。保留 `run` / `result` / `steer` / `help` 与参数容错。
 - 通过 `pi.subagents.agents` 附带上面的 `executor` / `verifier`（编排者是主会话本身，不需要 agent 定义）。
 - 上述 run prompt 路径校验。
-- `subagent_type` 白名单：只放行 `executor` / `verifier`（大小写不敏感，自动归一化）。引擎自带的 general-purpose、Explore、Plan 和未知类型在外壳层就被拒绝，不进引擎、不 fallback 到 general-purpose——深度锁死是代码结构，不是 prompt 约束。
-- `run` 默认前台（结果 inline 返回）；并行派活显式传 `run_in_background: true`。
-- `help` 的 input 认裸字符串（`"run"`）和 JSON（`{"operation":"run"}`）；认不出的明确报错，不再静默落到通用摘要。
-- 角色规则：任务文件约束优先于角色默认做法（只读任务不填「交回」一节，只在报告里交回）；executor 开始前记录工作区基线，verifier 只对照基线看新增改动，工作区本来脏不算执行者责任。
-- delegation-policy 融入 facade：每轮至多派生两次、强制 fresh context（`inherit_context` 关死、`resume` 剥离），任务文件是唯一交接。
+- 派生白名单：只允许 `executor` / `verifier`；内置类型和未知类型（会回落 general-purpose）在 facade 层拒绝，深度结构锁定。
+- `run` 默认前台；并行派生显式 `run_in_background: true`。
+- delegation-policy 融入 facade：并发上限（默认 executor 活跃 2 个、verifier 1 个且强制前台；在 `~/.pi/agent/pi-subagents-lean.json` 用 `maxActiveExecutors` / `maxActiveVerifiers` 改，reload 生效）、强制 fresh context（`inherit_context` 关死、`resume` 剥离），任务文件是唯一交接。
 - executor 禁用 `ask_user_question`；问题经任务文件/最终消息回传。
+- 任务约束覆盖角色默认；executor 记录工作区基线，verifier 只判相对基线的新增改动。
+- `help` 接受 `{"operation":"run"}` JSON，未识别输入明确报错而非静默降级。
 - 通用 verifier 防护：`docs/scripts/verifier-guard.sh` 在工作区可写时拒绝启动 verifier——文件系统级、harness 无关，不用每台设备装插件。
 - 文档瘦身；其余都是上游的，看上游 README。
 
