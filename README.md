@@ -8,8 +8,8 @@ Upstream chain: [tintinweb/pi-subagents](https://github.com/tintinweb/pi-subagen
 
 ```bash
 pi install git:github.com/SHAWNSVAN/pi-subagents-lean
-# or, from a local checkout:
-pi install .
+# or, from a local checkout (install dependencies first — pi install . does not):
+npm ci && pi install .
 ```
 
 Requires Pi `>=1.1.0` and Node.js `>=22.19.0`. Don't install it alongside upstream or another pi-subagents wrapper, or the tools register twice.
@@ -32,6 +32,10 @@ Copy `docs/roles/`, `docs/units/_template.md`, and `docs/tasks/_template.md` int
 - Removed the `workflow` operation; the engine's scripted orchestration is not exposed. `run` / `result` / `steer` / `help` and forgiving arguments are kept.
 - Ships the `executor` / `verifier` agents above (the orchestrator is the main session, so it needs no agent definition) via `pi.subagents.agents`.
 - Run-prompt path validation as described above.
+- `subagent_type` whitelist: only `executor` / `verifier` (case-insensitive, normalized). The engine's built-ins (general-purpose, Explore, Plan) and unknown types are rejected in the facade before the engine sees them — no fallback to general-purpose, so dispatch depth is locked in code, not by prompt.
+- `run` is foreground by default (result inline); parallel dispatch opts in with `run_in_background: true`.
+- `help` accepts a bare operation (`"run"`) or JSON (`{"operation":"run"}`); unrecognized input is reported instead of silently downgraded to the generic summary.
+- Role rules: task-file constraints override role defaults (a read-only task reports inline instead of filling the handoff section); the executor records a workspace baseline first and the verifier judges only changes added on top of it, so a pre-existing dirty tree is not the executor's fault.
 - Slimmed docs; everything else is upstream's — see the upstream READMEs.
 
 ## License

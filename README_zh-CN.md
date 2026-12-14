@@ -8,8 +8,8 @@
 
 ```bash
 pi install git:github.com/SHAWNSVAN/pi-subagents-lean
-# 或本地 checkout：
-pi install .
+# 或本地 checkout（先装依赖，pi install . 不会代劳）：
+npm ci && pi install .
 ```
 
 需要 Pi `>=1.1.0`、Node.js `>=22.19.0`。不要和原版或其他 pi-subagents 包装同时装，工具会注册两次。
@@ -32,6 +32,10 @@ pi install .
 - 删除 `workflow` 操作，不暴露引擎的脚本编排。保留 `run` / `result` / `steer` / `help` 与参数容错。
 - 通过 `pi.subagents.agents` 附带上面的 `executor` / `verifier`（编排者是主会话本身，不需要 agent 定义）。
 - 上述 run prompt 路径校验。
+- `subagent_type` 白名单：只放行 `executor` / `verifier`（大小写不敏感，自动归一化）。引擎自带的 general-purpose、Explore、Plan 和未知类型在外壳层就被拒绝，不进引擎、不 fallback 到 general-purpose——深度锁死是代码结构，不是 prompt 约束。
+- `run` 默认前台（结果 inline 返回）；并行派活显式传 `run_in_background: true`。
+- `help` 的 input 认裸字符串（`"run"`）和 JSON（`{"operation":"run"}`）；认不出的明确报错，不再静默落到通用摘要。
+- 角色规则：任务文件约束优先于角色默认做法（只读任务不填「交回」一节，只在报告里交回）；executor 开始前记录工作区基线，verifier 只对照基线看新增改动，工作区本来脏不算执行者责任。
 - 文档瘦身；其余都是上游的，看上游 README。
 
 ## License

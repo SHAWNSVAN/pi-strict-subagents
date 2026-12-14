@@ -392,6 +392,7 @@ test("package ships executor and verifier agents", async () => {
   const verifier = read("verifier");
   assert.equal(existsSync(new URL("agents/orchestrator.md", root)), false);
   assert.match(executor, /allowed_subagents: none/);
+  assert.match(executor, /disallowed_tools: ask_user_question/);
   assert.match(verifier, /allowed_subagents: none/);
   assert.match(verifier, /tools: read, grep, find, ls/);
   for (const text of [executor, verifier]) {
