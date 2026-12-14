@@ -601,7 +601,7 @@ test("concurrency cap counts active background executors across turns", async ()
   for (let i = 0; i < 2; i++) await runBg();
   pi.emit("turn_start");
   await assert.rejects(runBg(), /concurrency limit/);
-  pi.emit("before_agent_start", { prompt: "<task-notification><task-id>agent-1</task-id></task-notification>" });
+  pi.emit("message_start", { message: { role: "custom", customType: "subagent-notification", content: "<task-notification><task-id>agent-1</task-id></task-notification>" } });
   await runBg();
   await assert.rejects(runBg(), /concurrency limit/);
   await facade.execute("call-result", { op: "result", agent_id: "agent-2" },

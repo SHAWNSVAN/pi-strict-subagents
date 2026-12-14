@@ -177,14 +177,14 @@ export function createSubagentsFacade(
     const active = new Map<string, string>(); // agent id (or placeholder) -> subagent_type
     const activeCount = (type: string) =>
       [...active.values()].filter((t) => t === type).length;
-    pi.on("before_agent_start", (event) => {
-      // Completion notifications arrive as a user-turn prompt carrying
-      // <task-id>...</task-id>; release those slots.
-      const prompt = "prompt" in event ? event.prompt : "";
-      for (const match of prompt.matchAll(/<task-id>([^<]+)<\/task-id>/g)) {
-        active.delete(match[1]);
-      }
-    });
+    const releaseNotified = (text: unknown) => {
+      if (typeof text !== "string") return;
+      for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) active.delete(m[1]);
+    };
+    // Notifications are pi.sendMessage custom messages (steer while busy,
+    // triggerTurn while idle), never a user prompt: read both shapes.
+    pi.on("message_start", (e) => { if (e.message.role === "custom") releaseNotified(e.message.content); });
+    pi.on("before_agent_start", (e) => releaseNotified("prompt" in e ? e.prompt : e.message.content));
 
     const parameters = FACADE_PARAMETERS;
 
