@@ -36,6 +36,9 @@ Copy `docs/roles/`, `docs/units/_template.md`, and `docs/tasks/_template.md` int
 - `run` is foreground by default (result inline); parallel dispatch opts in with `run_in_background: true`.
 - `help` accepts a bare operation (`"run"`) or JSON (`{"operation":"run"}`); unrecognized input is reported instead of silently downgraded to the generic summary.
 - Role rules: task-file constraints override role defaults (a read-only task reports inline instead of filling the handoff section); the executor records a workspace baseline first and the verifier judges only changes added on top of it, so a pre-existing dirty tree is not the executor's fault.
+- Delegation policy merged into the facade: at most two dispatches per turn, always fresh context (`inherit_context` forced off, `resume` stripped) — the task file is the only handoff.
+- Executor cannot call `ask_user_question`; questions go back through the task file / final message.
+- Generic verifier guard: `docs/scripts/verifier-guard.sh` refuses to launch a verifier in a writable workspace — filesystem-level, harness-agnostic, no per-device plugin.
 - Slimmed docs; everything else is upstream's — see the upstream READMEs.
 
 ## License

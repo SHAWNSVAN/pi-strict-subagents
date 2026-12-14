@@ -131,12 +131,19 @@ function prepareFacadeArguments(args: unknown): any {
 }
 
 
+// Delegation policy (merged from the standalone delegation-policy extension):
+// at most one batch of two dispatches per turn, always fresh context. The
+// counter resets on turn_start; the cap is enforced here, not by prompt.
+const MAX_RUNS_PER_TURN = 2;
+
 export function createSubagentsFacade(
   upstream: UpstreamExtension = subagents,
 ): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI): void => {
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
+    let runsThisTurn = 0;
+    pi.on("turn_start", () => { runsThisTurn = 0; });
 
     const parameters = FACADE_PARAMETERS;
 
@@ -239,6 +246,18 @@ export function createSubagentsFacade(
           // costing an extra result round-trip. Parallel dispatch opts in with
           // run_in_background: true.
           if (routedParams.run_in_background === undefined) routedParams.run_in_background = false;
+          // Fresh context always: the task file is the handoff, parent
+          // conversation never leaks into a dispatch. Resume would smuggle
+          // prior context back in, so it is stripped too.
+          routedParams.inherit_context = false;
+          delete routedParams.resume;
+          if (runsThisTurn >= MAX_RUNS_PER_TURN) {
+            throw new Error(
+              `subagent dispatch limit: at most ${MAX_RUNS_PER_TURN} runs per turn. ` +
+              "Wait for results, then dispatch the next batch in a later turn.",
+            );
+          }
+          runsThisTurn += 1;
         }
         const validationErrors = [...Value.Errors(target.parameters, routedParams)];
         if (validationErrors.length > 0) {

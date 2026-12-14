@@ -36,6 +36,9 @@ npm ci && pi install .
 - `run` 默认前台（结果 inline 返回）；并行派活显式传 `run_in_background: true`。
 - `help` 的 input 认裸字符串（`"run"`）和 JSON（`{"operation":"run"}`）；认不出的明确报错，不再静默落到通用摘要。
 - 角色规则：任务文件约束优先于角色默认做法（只读任务不填「交回」一节，只在报告里交回）；executor 开始前记录工作区基线，verifier 只对照基线看新增改动，工作区本来脏不算执行者责任。
+- delegation-policy 融入 facade：每轮至多派生两次、强制 fresh context（`inherit_context` 关死、`resume` 剥离），任务文件是唯一交接。
+- executor 禁用 `ask_user_question`；问题经任务文件/最终消息回传。
+- 通用 verifier 防护：`docs/scripts/verifier-guard.sh` 在工作区可写时拒绝启动 verifier——文件系统级、harness 无关，不用每台设备装插件。
 - 文档瘦身；其余都是上游的，看上游 README。
 
 ## License

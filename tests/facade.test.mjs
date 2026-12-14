@@ -67,10 +67,11 @@ function makeFakeUpstream(calls = []) {
 
 function makePi() {
   const tools = [];
+  const handlers = new Map();
   const noOp = () => undefined;
   const pi = new Proxy({
     registerTool(tool) { tools.push(tool); },
-    on: noOp,
+    on(event, handler) { handlers.set(event, handler); },
     registerCommand: noOp,
     registerShortcut: noOp,
     registerMessageRenderer: noOp,
@@ -78,6 +79,7 @@ function makePi() {
   }, {
     get(target, key) {
       if (key === "tools") return tools;
+      if (key === "emit") return (event, ...args) => handlers.get(event)?.(...args);
       return key in target ? target[key] : noOp;
     },
   });
@@ -181,6 +183,7 @@ test("run forwards common fields and the complete execution context to Agent", a
       description: "inspect parser",
       subagent_type: "executor",
       run_in_background: true,
+      inherit_context: false,
     },
     signal,
     onUpdate,
@@ -195,6 +198,7 @@ test("run forwards common fields and the complete execution context to Agent", a
       description: "inspect parser",
       subagent_type: "executor",
       run_in_background: true,
+      inherit_context: false,
     },
     signal,
     onUpdate,
@@ -239,6 +243,7 @@ test("run merges advanced JSON while direct common fields take precedence", asyn
     description: "advanced run",
     subagent_type: "executor",
     run_in_background: false,
+    inherit_context: false,
   });
 });
 
@@ -259,7 +264,7 @@ test("prepareArguments infers an omitted op only from unambiguous fields", async
     assert.ok(Value.Check(facade.parameters, prepared));
     await facade.execute(`call-${op}`, prepared, undefined, undefined, { cwd: "C:/work" });
     assert.equal(calls.at(-1).name, toolName);
-    assert.deepEqual(calls.at(-1).params, op === "run" ? { ...raw, run_in_background: false } : raw);
+    assert.deepEqual(calls.at(-1).params, op === "run" ? { ...raw, run_in_background: false, inherit_context: false } : raw);
   }
 
   const explicit = { op: "help", prompt: "Inspect" };
@@ -371,6 +376,7 @@ test("run prompt validation enforces dispatch by file for long prompts", async (
   await run("调研一下竞品定价并汇总成表");
   // Long dispatch by task/Unit file path is allowed.
   await run("按 docs/tasks/竞品调研.md 工作。" + "背景见任务文件。".repeat(20));
+  pi.emit("turn_start");
   await run("按 docs/units/季度汇报.md 工作");
   assert.equal(calls.length, 3);
 
@@ -533,4 +539,23 @@ test("validates and routes against the real pinned upstream schemas", async () =
     else process.env.PI_CODING_AGENT_DIR = previousDir;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("delegation policy: two runs per turn, fresh context, no resume", async () => {
+  const calls = [];
+  const pi = makePi();
+  createSubagentsFacade(makeFakeUpstream(calls))(pi);
+  const facade = pi.tools[0];
+  const run = () => facade.execute("call-cap", {
+    op: "run", prompt: "Inspect", description: "inspect", subagent_type: "executor",
+    input: JSON.stringify({ inherit_context: true, resume: "agent-9" }),
+  }, undefined, undefined, { cwd: "C:/work" });
+  await run();
+  await run();
+  assert.equal(calls[0].params.inherit_context, false);
+  assert.equal("resume" in calls[0].params, false);
+  await assert.rejects(run(), /dispatch limit/);
+  pi.emit("turn_start");
+  await run();
+  assert.equal(calls.length, 3);
 });
