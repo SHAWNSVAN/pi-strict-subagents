@@ -106,8 +106,8 @@ export function validateRunPrompt(prompt: unknown): void {
 // be dispatched. The engine's built-ins (general-purpose can itself delegate,
 // Explore, Plan) and unknown types (which fall back to general-purpose) are
 // rejected here, before the engine sees them.
-// worker/reviewer, not executor/verifier: those names belong to the Orca
-// dispatch seats. Agent definitions ship as agents/worker.md etc.
+// worker/reviewer are kept distinct from the Orca dispatch seats. Agent
+// definitions ship as agents/worker.md etc.
 const ALLOWED_SUBAGENT_TYPES = new Set(["worker", "reviewer"]);
 
 export function validateRunType(subagentType: unknown): string {
@@ -138,15 +138,15 @@ function prepareFacadeArguments(args: unknown): any {
 
 // Delegation policy (merged from the standalone delegation-policy extension):
 // concurrency caps, not per-turn caps. Defaults are conservative for a
-// laptop also running a local verifier model: two executors, one verifier
+// laptop also running a local reviewer model: two workers, one reviewer
 // (always foreground). Override in ~/.pi/agent/pi-subagents-lean.json:
-// {"maxActiveExecutors": 2, "maxActiveVerifiers": 1} (reload Pi to apply).
+// {"maxActiveWorkers": 2, "maxActiveReviewers": 1} (reload Pi to apply).
 // Active background runs are tracked by agent id and released on their
 // completion notification or a result lookup; caps are enforced here, not
-// by prompt. Always fresh context; resume is stripped.
+// by prompt. Fresh context; a worker may be resumed once, reviewers stay fresh.
 export interface SubagentsLeanConfig {
-  maxActiveExecutors?: number;
-  maxActiveVerifiers?: number;
+  maxActiveWorkers?: number;
+  maxActiveReviewers?: number;
 }
 
 function clampCap(value: unknown, fallback: number): number {
@@ -154,25 +154,24 @@ function clampCap(value: unknown, fallback: number): number {
   return Number.isFinite(n) && n >= 1 && n <= 16 ? n : fallback;
 }
 
-function loadConfig(): Required<SubagentsLeanConfig> {
-  let file: SubagentsLeanConfig = {};
+function loadConfig(): SubagentsLeanConfig {
   try {
-    file = JSON.parse(readFileSync(
+    const parsed = JSON.parse(readFileSync(
       join(homedir(), ".pi", "agent", "pi-subagents-lean.json"), "utf8",
-    )) as SubagentsLeanConfig;
+    )) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as SubagentsLeanConfig;
+    }
   } catch { /* no config file: defaults */ }
-  return {
-    maxActiveExecutors: clampCap(file.maxActiveExecutors, 2),
-    maxActiveVerifiers: clampCap(file.maxActiveVerifiers, 1),
-  };
+  return {};
 }
 
 export function createSubagentsFacade(
   upstream: UpstreamExtension = subagents,
   config: SubagentsLeanConfig = loadConfig(),
 ): (pi: ExtensionAPI) => void {
-  const maxActiveExecutors = clampCap(config.maxActiveExecutors, 2);
-  const maxActiveVerifiers = clampCap(config.maxActiveVerifiers, 1);
+  const maxActiveWorkers = clampCap(config.maxActiveWorkers, 2);
+  const maxActiveReviewers = clampCap(config.maxActiveReviewers, 1);
   return (pi: ExtensionAPI): void => {
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
@@ -189,17 +188,15 @@ export function createSubagentsFacade(
     pi.on("message_start", (e) => { if (e.message.role === "custom") releaseNotified(e.message.content); });
     pi.on("before_agent_start", (e) => releaseNotified("prompt" in e ? e.prompt : e.message.content));
 
-    const parameters = FACADE_PARAMETERS;
-
     const facadeTool: ToolDefinition<typeof FACADE_PARAMETERS, any, any> = {
       name: "subagent",
       label: "Subagent",
       description: "Run or inspect subagents through one tool; use help for advanced parameters.",
-      parameters,
+      parameters: FACADE_PARAMETERS,
       promptGuidelines: [
         "subagent: op=run requires prompt, description (3-5 words), and subagent_type. Dispatch worker/reviewer by task file path only (docs/tasks/<name>.md), not by restating requirements.",
         "subagent: result and steer need agent_id; steer needs message. Direct fields override input.",
-        `subagent: foreground by default; parallel workers up to ${maxActiveExecutors} active via run_in_background:true, await notifications. Reviewer serial, one active. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
+        `subagent: foreground by default; parallel workers up to ${maxActiveWorkers} active via run_in_background:true, await notifications. Reviewer serial, one active. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
       ],
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
@@ -283,6 +280,7 @@ export function createSubagentsFacade(
           }
         }
         const routedParams: Record<string, any> = { ...advanced, ...common };
+        let resumeId: string | undefined;
         if (params.op === "run") {
           routedParams.subagent_type = validateRunType(routedParams.subagent_type);
           validateRunPrompt(routedParams.prompt);
@@ -298,18 +296,17 @@ export function createSubagentsFacade(
           // always fresh so verification stays independent.
           routedParams.inherit_context = false;
           if (routedParams.resume !== undefined) {
-            const rid = String(routedParams.resume);
+            resumeId = String(routedParams.resume);
             if (routedParams.subagent_type !== "worker") {
               throw new Error("resume is worker-only; reviewer always runs fresh.");
             }
-            if (resumed.has(rid)) {
-              throw new Error(`worker ${rid} was already resumed once; dispatch fresh for further rework.`);
+            if (resumed.has(resumeId)) {
+              throw new Error(`worker ${resumeId} was already resumed once; dispatch fresh for further rework.`);
             }
-            resumed.add(rid);
           }
           const cap = routedParams.subagent_type === "reviewer"
-            ? maxActiveVerifiers
-            : maxActiveExecutors;
+            ? maxActiveReviewers
+            : maxActiveWorkers;
           if (activeCount(routedParams.subagent_type) >= cap) {
             throw new Error(
               routedParams.subagent_type === "reviewer"
@@ -340,17 +337,19 @@ export function createSubagentsFacade(
         // cannot race past the cap; swap the placeholder for the real agent
         // id once a background run reports it.
         const placeholder = `pending:${callId}`;
-        active.set(placeholder, params.subagent_type ?? routedParams.subagent_type);
+        active.set(placeholder, routedParams.subagent_type);
+        if (resumeId !== undefined) resumed.add(resumeId);
         try {
           const result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
           active.delete(placeholder);
           const agentId = result?.details?.agentId;
           if (routedParams.run_in_background && agentId) {
-            active.set(agentId, params.subagent_type ?? routedParams.subagent_type);
+            active.set(agentId, routedParams.subagent_type);
           }
           return result;
         } catch (error) {
           active.delete(placeholder);
+          if (resumeId !== undefined) resumed.delete(resumeId);
           throw error;
         }
       },

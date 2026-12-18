@@ -140,7 +140,7 @@ test("uses enabled names from real pinned upstream initialization", () => {
   }
 });
 
-test("subagent_type description lists only executor and verifier", () => {
+test("subagent_type description lists only worker and reviewer", () => {
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream())(pi);
   assert.equal(pi.tools[0].parameters.properties.subagent_type.description,
@@ -387,26 +387,26 @@ test("run prompt validation enforces dispatch by file for long prompts", async (
   assert.equal(calls.length, 3);
 });
 
-test("package ships executor and verifier agents", async () => {
+test("package ships worker and reviewer agents", async () => {
   const { readFileSync, existsSync } = await import("node:fs");
   const root = new URL("../", import.meta.url);
   const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
   assert.deepEqual(pkg.pi.subagents.agents, ["./agents"]);
   assert.ok(pkg.files.includes("agents"));
   const read = (name) => readFileSync(new URL(`agents/${name}.md`, root), "utf8");
-  const executor = read("worker");
-  const verifier = read("reviewer");
+  const worker = read("worker");
+  const reviewer = read("reviewer");
   assert.equal(existsSync(new URL("agents/orchestrator.md", root)), false);
-  assert.match(executor, /allowed_subagents: none/);
-  assert.match(executor, /disallowed_tools: ask_user_question/);
-  assert.match(verifier, /allowed_subagents: none/);
-  assert.match(verifier, /tools: read, grep, find, ls/);
-  for (const text of [executor, verifier]) {
+  assert.match(worker, /allowed_subagents: none/);
+  assert.match(worker, /disallowed_tools: ask_user_question/);
+  assert.match(reviewer, /allowed_subagents: none/);
+  assert.match(reviewer, /tools: read, grep, find, ls/);
+  for (const text of [worker, reviewer]) {
     assert.doesNotMatch(text, /^model:/m);
     assert.match(text, /isolation: off/);
   }
   for (const rel of ["docs/roles/coordinator.md", "docs/roles/orchestrator.md",
-    "docs/roles/executor.md", "docs/roles/verifier.md",
+    "docs/roles/worker.md", "docs/roles/reviewer.md",
     "docs/units/_template.md", "docs/tasks/_template.md"]) {
     assert.ok(existsSync(new URL(rel, root)), rel);
   }
@@ -556,22 +556,22 @@ test("delegation policy: fresh context, no resume, foreground runs free their sl
   assert.equal(calls.length, 6);
 });
 
-test("verifier runs are serial: forced foreground, slot freed on completion", async () => {
+test("reviewer runs are serial: forced foreground, slot freed on completion", async () => {
   const calls = [];
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
   const facade = pi.tools[0];
-  const runVerifier = () => facade.execute("call-verifier", {
+  const runReviewer = () => facade.execute("call-reviewer", {
     op: "run", prompt: "Verify", description: "verify", subagent_type: "reviewer",
     run_in_background: true,
   }, undefined, undefined, { cwd: "C:/work" });
-  await runVerifier();
+  await runReviewer();
   assert.equal(calls[0].params.run_in_background, false);
-  await runVerifier();
+  await runReviewer();
   assert.equal(calls.length, 2);
 });
 
-test("concurrency cap counts active background executors across turns", async () => {
+test("concurrency cap counts active background workers across turns", async () => {
   const calls = [];
   let seq = 0;
   const upstream = (pi) => {
@@ -626,7 +626,7 @@ test("concurrency caps are configurable", async () => {
     }
   };
   const pi = makePi();
-  createSubagentsFacade(upstream, { maxActiveExecutors: 3 })(pi);
+  createSubagentsFacade(upstream, { maxActiveWorkers: 3 })(pi);
   const facade = pi.tools[0];
   const runBg = () => facade.execute(`call-${seq}`, {
     op: "run", prompt: "Inspect", description: "inspect", subagent_type: "worker",
