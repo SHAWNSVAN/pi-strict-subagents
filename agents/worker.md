@@ -1,5 +1,5 @@
 ---
-name: executor
+name: worker
 description: 执行一个任务：调研、搜索本地文件、整理资料、完成具体工作并交回证据。编排者分派任务文件时使用。
 allowed_subagents: none
 disallowed_tools: ask_user_question

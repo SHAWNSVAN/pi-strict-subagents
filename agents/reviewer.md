@@ -1,5 +1,5 @@
 ---
-name: verifier
+name: reviewer
 description: 独立验证一个任务的结果：只看任务文件和成果本身，逐条对照验收标准。执行者交回 ready 之后，由编排者使用。
 tools: read, grep, find, ls
 allowed_subagents: none

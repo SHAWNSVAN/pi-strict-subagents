@@ -32,7 +32,7 @@ type CapturedTool = ToolDefinition<any, any, any>;
 type UpstreamExtension = (pi: ExtensionAPI) => void;
 type FacadeOperation = "run" | "result" | "steer" | "help";
 
-const SUBAGENT_TYPE_HELP = 'Agent type: executor or verifier.';
+const SUBAGENT_TYPE_HELP = 'Agent type: worker or reviewer.';
 const FACADE_PARAMETERS = Type.Object({
   op: Type.Unsafe<FacadeOperation>({
     type: "string",
@@ -106,7 +106,9 @@ export function validateRunPrompt(prompt: unknown): void {
 // be dispatched. The engine's built-ins (general-purpose can itself delegate,
 // Explore, Plan) and unknown types (which fall back to general-purpose) are
 // rejected here, before the engine sees them.
-const ALLOWED_SUBAGENT_TYPES = new Set(["executor", "verifier"]);
+// worker/reviewer, not executor/verifier: those names belong to the Orca
+// dispatch seats. Agent definitions ship as agents/worker.md etc.
+const ALLOWED_SUBAGENT_TYPES = new Set(["worker", "reviewer"]);
 
 export function validateRunType(subagentType: unknown): string {
   if (typeof subagentType === "string") {
@@ -114,9 +116,9 @@ export function validateRunType(subagentType: unknown): string {
     if (ALLOWED_SUBAGENT_TYPES.has(normalized)) return normalized;
   }
   throw new Error(
-    `subagent_type must be "executor" or "verifier", got ${JSON.stringify(subagentType ?? null)}. ` +
+    `subagent_type must be "worker" or "reviewer", got ${JSON.stringify(subagentType ?? null)}. ` +
     "Built-in types (general-purpose, Explore, Plan) are disabled so dispatch depth stays locked: " +
-    "the orchestrator is the main session, executor does the work, verifier checks it.",
+    "the orchestrator is the main session, worker does the work, reviewer checks it.",
   );
 }
 
@@ -175,6 +177,7 @@ export function createSubagentsFacade(
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
     const active = new Map<string, string>(); // agent id (or placeholder) -> subagent_type
+    const resumed = new Set<string>(); // worker agent ids already resumed once
     const activeCount = (type: string) =>
       [...active.values()].filter((t) => t === type).length;
     const releaseNotified = (text: unknown) => {
@@ -194,9 +197,9 @@ export function createSubagentsFacade(
       description: "Run or inspect subagents through one tool; use help for advanced parameters.",
       parameters,
       promptGuidelines: [
-        "subagent: op=run requires prompt, description (3-5 words), and subagent_type. Dispatch executor/verifier by task file path only (docs/tasks/<name>.md), not by restating requirements.",
+        "subagent: op=run requires prompt, description (3-5 words), and subagent_type. Dispatch worker/reviewer by task file path only (docs/tasks/<name>.md), not by restating requirements.",
         "subagent: result and steer need agent_id; steer needs message. Direct fields override input.",
-        `subagent: foreground by default; parallel executors up to ${maxActiveExecutors} active via run_in_background:true, await notifications. Verifier serial, one active. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
+        `subagent: foreground by default; parallel workers up to ${maxActiveExecutors} active via run_in_background:true, await notifications. Reviewer serial, one active. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
       ],
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
@@ -287,22 +290,32 @@ export function createSubagentsFacade(
           // costing an extra result round-trip. Parallel dispatch opts in with
           // run_in_background: true.
           if (routedParams.run_in_background === undefined) routedParams.run_in_background = false;
-          // Verifier never runs in background: serial local verification.
-          if (routedParams.subagent_type === "verifier") routedParams.run_in_background = false;
-          // Fresh context always: the task file is the handoff, parent
-          // conversation never leaks into a dispatch. Resume would smuggle
-          // prior context back in, so it is stripped too.
+          // Reviewer never runs in background: serial local verification.
+          if (routedParams.subagent_type === "reviewer") routedParams.run_in_background = false;
+          // Fresh context always: parent conversation never leaks in.
+          // One exception: a worker may be resumed once for rework on the
+          // same task (its own prior context is the point); reviewer is
+          // always fresh so verification stays independent.
           routedParams.inherit_context = false;
-          delete routedParams.resume;
-          const cap = routedParams.subagent_type === "verifier"
+          if (routedParams.resume !== undefined) {
+            const rid = String(routedParams.resume);
+            if (routedParams.subagent_type !== "worker") {
+              throw new Error("resume is worker-only; reviewer always runs fresh.");
+            }
+            if (resumed.has(rid)) {
+              throw new Error(`worker ${rid} was already resumed once; dispatch fresh for further rework.`);
+            }
+            resumed.add(rid);
+          }
+          const cap = routedParams.subagent_type === "reviewer"
             ? maxActiveVerifiers
             : maxActiveExecutors;
           if (activeCount(routedParams.subagent_type) >= cap) {
             throw new Error(
-              routedParams.subagent_type === "verifier"
-                ? "verifier runs are serial: one verifier is already active. " +
-                  "Wait for its result before dispatching the next verification."
-                : `subagent concurrency limit: ${cap} executors already active. ` +
+              routedParams.subagent_type === "reviewer"
+                ? "reviewer runs are serial: one reviewer is already active. " +
+                  "Wait for its result before dispatching the next review."
+                : `subagent concurrency limit: ${cap} workers already active. ` +
                   "Wait for one to finish before dispatching more.",
             );
           }
@@ -327,13 +340,13 @@ export function createSubagentsFacade(
         // cannot race past the cap; swap the placeholder for the real agent
         // id once a background run reports it.
         const placeholder = `pending:${callId}`;
-        active.set(placeholder, routedParams.subagent_type);
+        active.set(placeholder, params.subagent_type ?? routedParams.subagent_type);
         try {
           const result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
           active.delete(placeholder);
           const agentId = result?.details?.agentId;
           if (routedParams.run_in_background && agentId) {
-            active.set(agentId, routedParams.subagent_type);
+            active.set(agentId, params.subagent_type ?? routedParams.subagent_type);
           }
           return result;
         } catch (error) {
