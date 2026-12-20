@@ -839,3 +839,79 @@ test("concurrency caps are configurable", async () => {
   for (let i = 0; i < 3; i++) await runBg();
   await assert.rejects(runBg(), /concurrency limit/);
 });
+
+test("notification release skips matchAll without a task-id marker", async () => {
+  let seq = 0;
+  const upstream = (pi) => {
+    for (const name of ["Agent", "get_subagent_result", "steer_subagent", "SubagentWorkflow"]) {
+      pi.registerTool({
+        name,
+        description: name,
+        parameters: name === "Agent"
+          ? Type.Object({ prompt: Type.String(), description: Type.String(), subagent_type: Type.String() })
+          : Type.Object({ agent_id: Type.String() }),
+        async execute() {
+          return { content: [{ type: "text", text: "bg" }], details: { agentId: `agent-${++seq}`, status: "background" } };
+        },
+      });
+    }
+  };
+  const pi = makePi();
+  createSubagentsFacade(upstream, { maxActiveWorkers: 1 })(pi);
+  const facade = pi.tools[0];
+  const runBg = () => facade.execute(`call-${seq}`, {
+    op: "run", prompt: "Inspect", description: "inspect", subagent_type: "worker",
+    run_in_background: true,
+  }, undefined, undefined, { cwd: "C:/work" });
+  await runBg();
+  const originalMatchAll = String.prototype.matchAll;
+  let matchAllCalls = 0;
+  String.prototype.matchAll = function (...args) {
+    matchAllCalls++;
+    return originalMatchAll.apply(this, args);
+  };
+  try {
+    pi.emit("message_start", {
+      message: { role: "custom", content: "<task-notification>no marker</task-notification>" },
+    });
+    assert.equal(matchAllCalls, 0);
+    await assert.rejects(runBg(), /concurrency limit/);
+    pi.emit("message_start", {
+      message: { role: "custom", content: "<task-notification><task-id>agent-1</task-id></task-notification>" },
+    });
+    assert.equal(matchAllCalls, 1);
+    await runBg();
+  } finally {
+    String.prototype.matchAll = originalMatchAll;
+  }
+});
+
+test("render path caches parsed input across repeated renders", () => {
+  const calls = [];
+  const pi = makePi();
+  createSubagentsFacade(makeFakeUpstream(calls))(pi);
+  const facade = pi.tools[0];
+  const theme = { fg: () => "" };
+  const args = { op: "result", agent_id: "agent-1", input: '{"wait":true,"verbose":true}' };
+  const originalParse = JSON.parse;
+  let parses = 0;
+  JSON.parse = (...parseArgs) => {
+    parses++;
+    return originalParse(...parseArgs);
+  };
+  try {
+    const first = facade.renderCall(args, theme, { args });
+    const second = facade.renderCall(args, theme, { args });
+    const resultView = facade.renderResult({ content: [], details: {} }, {}, theme, { args });
+    assert.equal(parses, 1);
+    assert.equal(first.args.wait, true);
+    assert.equal(second.args.wait, true);
+    assert.equal(resultView.context.args.verbose, true);
+    const other = { ...args, input: '{"wait":false}' };
+    const third = facade.renderCall(other, theme, { args: other });
+    assert.equal(parses, 2);
+    assert.equal(third.args.wait, false);
+  } finally {
+    JSON.parse = originalParse;
+  }
+});

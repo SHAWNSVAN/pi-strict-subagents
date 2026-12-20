@@ -44,10 +44,24 @@ function makePi() {
         const list = eventHandlers.get(channel) ?? [];
         list.push(handler);
         eventHandlers.set(channel, list);
-        return () => {};
+        return () => {
+          const current = eventHandlers.get(channel);
+          if (!current) return;
+          const index = current.indexOf(handler);
+          if (index >= 0) current.splice(index, 1);
+        };
+      },
+      off(channel, handler) {
+        const current = eventHandlers.get(channel);
+        if (!current) return;
+        const index = current.indexOf(handler);
+        if (index >= 0) current.splice(index, 1);
+      },
+      removeListener(channel, handler) {
+        this.off(channel, handler);
       },
       emit(channel, data) {
-        for (const handler of eventHandlers.get(channel) ?? []) handler(data);
+        for (const handler of [...(eventHandlers.get(channel) ?? [])]) handler(data);
       },
     },
   };
@@ -55,6 +69,9 @@ function makePi() {
     pi,
     tools,
     sent,
+    listenerCount(channel) {
+      return eventHandlers.get(channel)?.length ?? 0;
+    },
     emit(event, ...args) {
       for (const handler of handlers.get(event) ?? []) handler(...args);
     },
@@ -405,7 +422,10 @@ test("child abort, parent shutdown, stop event, and child shutdown clear pending
   const outcome2 = await wait2;
   assert.equal(outcome2.details.status, "blocked");
   assert.equal(outcome2.details.reason, "shutdown");
-  const id3 = await spawnBackground(parent, "worker");
+  assert.ok(await spawnBackground(parent, "worker"));
+
+  const stopParent = makeParent({ maxActiveWorkers: 1 });
+  const id3 = await spawnBackground(stopParent, "worker");
   assert.ok(id3);
 
   const wait3 = child.tool.execute(
@@ -416,11 +436,11 @@ test("child abort, parent shutdown, stop event, and child shutdown clear pending
     childContext(sessionNameFor("worker", id3)),
   );
   await tick();
-  parent.pi.events.emit("subagents:failed", { id: id3, status: "stopped" });
+  stopParent.pi.events.emit("subagents:failed", { id: id3, status: "stopped" });
   const outcome3 = await wait3;
   assert.equal(outcome3.details.status, "blocked");
   assert.equal(outcome3.details.reason, "stopped");
-  const id4 = await spawnBackground(parent, "worker");
+  const id4 = await spawnBackground(stopParent, "worker");
   assert.ok(id4);
 
   const child2 = makeChild();
@@ -436,7 +456,41 @@ test("child abort, parent shutdown, stop event, and child shutdown clear pending
   const outcome4 = await wait4;
   assert.equal(outcome4.details.status, "blocked");
   assert.equal(outcome4.details.reason, "aborted");
-  assert.ok(await spawnBackground(parent, "worker"));
+  assert.ok(await spawnBackground(stopParent, "worker"));
+});
+
+test("session_shutdown clears known/settled agents and removes event listeners", async () => {
+  const parent = makeParent({ maxActiveWorkers: 1 });
+  const child = makeChild();
+  const id = await spawnBackground(parent, "worker");
+  const wait = child.tool.execute(
+    "settled-contact",
+    { question: "settle before shutdown" },
+    undefined,
+    undefined,
+    childContext(sessionNameFor("worker", id)),
+  );
+  await tick();
+  const reply = await parent.facade.execute("reply-before-shutdown", {
+    op: "reply", agent_id: id, message: "answer",
+  }, undefined, undefined, { cwd: "C:/work" });
+  assert.equal(reply.details.status, "replied");
+  assert.equal((await wait).details.status, "replied");
+  const beforeShutdown = await parent.facade.execute("reply-settled-before", {
+    op: "reply", agent_id: id, message: "again",
+  }, undefined, undefined, { cwd: "C:/work" });
+  assert.equal(beforeShutdown.details.error, "already_settled");
+  assert.equal(parent.listenerCount("subagents:completed"), 1);
+  assert.equal(parent.listenerCount("subagents:failed"), 1);
+
+  parent.emit("session_shutdown", { reason: "quit" });
+  assert.equal(parent.listenerCount("subagents:completed"), 0);
+  assert.equal(parent.listenerCount("subagents:failed"), 0);
+  const afterShutdown = await parent.facade.execute("reply-after-shutdown", {
+    op: "reply", agent_id: id, message: "late",
+  }, undefined, undefined, { cwd: "C:/work" });
+  assert.equal(afterShutdown.details.error, "unknown_agent");
+  assert.match(afterShutdown.content[0].text, /unknown agent/);
 });
 
 test("malformed config warns and falls back to default timeout without crashing", () => {

@@ -154,17 +154,43 @@ function capturePi(pi: ExtensionAPI, tools: Map<string, CapturedTool>): Extensio
   });
 }
 
-function renderParams(params: Record<string, unknown>): Record<string, unknown> {
+type ParsedFacadeInput = { ok: true; value: unknown } | { ok: false; error: string };
+const MAX_PARSED_INPUT_CACHE = 32;
+
+function parseFacadeInput(
+  input: string,
+  cache: Map<string, ParsedFacadeInput>,
+): ParsedFacadeInput {
+  const cached = cache.get(input);
+  if (cached) {
+    cache.delete(input);
+    cache.set(input, cached);
+    return cached;
+  }
+  let parsed: ParsedFacadeInput;
+  try {
+    parsed = { ok: true, value: JSON.parse(input) as unknown };
+  } catch (error) {
+    parsed = { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  cache.set(input, parsed);
+  if (cache.size > MAX_PARSED_INPUT_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return parsed;
+}
+
+function renderParams(
+  params: Record<string, unknown>,
+  parseCache: Map<string, ParsedFacadeInput>,
+): Record<string, unknown> {
   const { op: _op, input, ...common } = params;
   if (typeof input !== "string" || !input) return common;
-  try {
-    const parsed = JSON.parse(input) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? { ...(parsed as Record<string, unknown>), ...common }
-      : common;
-  } catch {
-    return common;
-  }
+  const parsed = parseFacadeInput(input, parseCache);
+  return parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+    ? { ...(parsed.value as Record<string, unknown>), ...common }
+    : common;
 }
 
 function getToolName(op: unknown): string {
@@ -413,6 +439,8 @@ export function createSubagentsFacade(
     const resumed = new Set<string>(); // worker agent ids already resumed once
     const knownAgents = new Set<string>();
     const settledContacts = new Map<string, string>();
+    const parsedInputCache = new Map<string, ParsedFacadeInput>();
+    const removeAgentListeners: Array<() => void> = [];
     const pendingContacts = new Map<string, {
       agentId: string;
       subagentType: string;
@@ -550,7 +578,7 @@ export function createSubagentsFacade(
       return [...active.values()].filter((t) => (t === "reviewer") === reviewer).length;
     };
     const releaseNotified = (text: unknown) => {
-      if (typeof text !== "string") return;
+      if (typeof text !== "string" || !text.includes("<task-id>")) return;
       for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) active.delete(m[1]);
     };
     // Notifications are pi.sendMessage custom messages (steer while busy,
@@ -561,6 +589,10 @@ export function createSubagentsFacade(
       for (const agentId of [...pendingContacts.keys()]) settleBlocked(agentId, "shutdown");
       active.clear();
       resumed.clear();
+      knownAgents.clear();
+      settledContacts.clear();
+      parsedInputCache.clear();
+      for (const remove of removeAgentListeners.splice(0)) remove();
     });
     const onAgentTerminal = (info: unknown) => {
       const id = (info as { id?: unknown })?.id;
@@ -571,8 +603,15 @@ export function createSubagentsFacade(
     };
     const events = (pi as any).events;
     if (events && typeof events.on === "function") {
-      events.on("subagents:completed", onAgentTerminal);
-      events.on("subagents:failed", onAgentTerminal);
+      const off = typeof events.off === "function"
+        ? (channel: string, handler: (info: unknown) => void) => events.off(channel, handler)
+        : typeof events.removeListener === "function"
+          ? (channel: string, handler: (info: unknown) => void) => events.removeListener(channel, handler)
+          : undefined;
+      for (const channel of ["subagents:completed", "subagents:failed"]) {
+        events.on(channel, onAgentTerminal);
+        if (off) removeAgentListeners.push(() => off(channel, onAgentTerminal));
+      }
     }
 
     const facadeTool: ToolDefinition<typeof FACADE_PARAMETERS, any, any> = {
@@ -588,7 +627,7 @@ export function createSubagentsFacade(
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
         const prepared = prepareFacadeArguments(args);
-        const routed = renderParams(prepared);
+        const routed = renderParams(prepared, parsedInputCache);
         const op = prepared.op;
         const target = tools.get(getToolName(op));
         if (target?.renderCall) {
@@ -598,7 +637,7 @@ export function createSubagentsFacade(
       },
       renderResult(result, options, theme, context) {
         const facadeArgs = prepareFacadeArguments(context.args);
-        const routed = renderParams(facadeArgs);
+        const routed = renderParams(facadeArgs, parsedInputCache);
         const toolName = getToolName(facadeArgs.op);
         const target = tools.get(toolName);
         if (target?.renderResult) {
@@ -617,17 +656,15 @@ export function createSubagentsFacade(
           // downgraded to the generic summary.
           let requested = params.input?.trim();
           if (requested?.startsWith("{") || requested?.startsWith('"')) {
-            try {
-              const parsed = JSON.parse(requested) as unknown;
-              requested = typeof parsed === "string"
-                ? parsed
-                : parsed && typeof parsed === "object"
-                  ? String((parsed as Record<string, unknown>).operation
-                      ?? (parsed as Record<string, unknown>).op ?? "")
-                  : "";
-            } catch {
-              requested = "";
-            }
+            const parsed = parseFacadeInput(requested, parsedInputCache);
+            requested = parsed.ok
+              ? typeof parsed.value === "string"
+                ? parsed.value
+                : parsed.value && typeof parsed.value === "object"
+                  ? String((parsed.value as Record<string, unknown>).operation
+                      ?? (parsed.value as Record<string, unknown>).op ?? "")
+                  : ""
+              : "";
           }
           const helpToolName = requested === "run"
             ? "Agent"
@@ -661,16 +698,14 @@ export function createSubagentsFacade(
         const { op: _op, input, ...common } = params;
         let advanced: Record<string, unknown> = {};
         if (input) {
-          try {
-            const parsed = JSON.parse(input) as unknown;
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-              throw new Error("expected a JSON object");
-            }
-            advanced = parsed as Record<string, unknown>;
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            throw new Error(`subagent input is invalid JSON: ${message}`);
+          const parsed = parseFacadeInput(input, parsedInputCache);
+          if (!parsed.ok) {
+            throw new Error(`subagent input is invalid JSON: ${parsed.error}`);
           }
+          if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+            throw new Error("subagent input is invalid JSON: expected a JSON object");
+          }
+          advanced = parsed.value as Record<string, unknown>;
         }
         const routedParams: Record<string, any> = { ...advanced, ...common };
         if (params.op === "reply") {
