@@ -1,13 +1,14 @@
 // pi-subagents-lean: one provider-facing facade over the full subagents runtime.
 // Complete operation schemas stay local and are disclosed through help on demand.
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import subagents from "@tintinweb/pi-subagents/src/index.ts";
 import { Text } from "@earendil-works/pi-tui";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 const COLLAPSED_DISPLAY_SERVICE = Symbol.for(
   "@local/pi-collapsed-tools.display-service.v1",
 );
@@ -32,7 +33,7 @@ type CapturedTool = ToolDefinition<any, any, any>;
 type UpstreamExtension = (pi: ExtensionAPI) => void;
 type FacadeOperation = "run" | "result" | "steer" | "help";
 
-const SUBAGENT_TYPE_HELP = 'Agent type: worker or reviewer.';
+const SUBAGENT_TYPE_HELP = 'Agent type: worker, reviewer, researcher, or runner.';
 const FACADE_PARAMETERS = Type.Object({
   op: Type.Unsafe<FacadeOperation>({
     type: "string",
@@ -80,46 +81,148 @@ function getToolName(op: unknown): string {
   return op === "result" ? "get_subagent_result" : op === "steer" ? "steer_subagent" : "Agent";
 }
 
-// Dispatch by file, not by restating requirements in the prompt: the task/Unit
-// file is the single source of truth, and each layer's context stays small.
-// Short inline dispatches (quick research, a lookup) stay allowed; anything
-// longer must point at a docs/tasks/*.md or docs/units/*.md file and stay
-// close to just that pointer, so a long restatement cannot ride along.
-const MAX_INLINE_PROMPT_CHARS = 280;
-const MAX_PATH_PROMPT_CHARS = 480;
-const HANDOFF_PATH = /(?:^|[\s"'`（(])(?:\.\/)?docs\/(?:tasks|units)\/[^\s"'`）)]+\.md/;
+const MAX_RUN_PROMPT_CHARS = 280;
 
 export function validateRunPrompt(prompt: unknown): void {
   if (typeof prompt !== "string") return; // schema validation reports it
   const text = prompt.trim();
-  if (text.length <= MAX_INLINE_PROMPT_CHARS) return;
-  if (text.length <= MAX_PATH_PROMPT_CHARS && HANDOFF_PATH.test(text)) return;
+  if (text.length <= MAX_RUN_PROMPT_CHARS) return;
   throw new Error(
-    "subagent run prompt is too long: dispatch by file instead of restating requirements. " +
-    "Write the goal, scope, and acceptance criteria into docs/tasks/<name>.md (or docs/units/<name>.md) " +
-    "and pass only that path, e.g. prompt: \"按 docs/tasks/<name>.md 工作\". " +
-    `Short inline prompts up to ${MAX_INLINE_PROMPT_CHARS} chars are fine for quick lookups.`,
+    `subagent run prompt is too long: ${text.length} chars exceeds ${MAX_RUN_PROMPT_CHARS}. ` +
+    "Describe only the goal, scope, and acceptance criteria.",
   );
 }
 
-// Depth is locked structurally, not by prompt: only the two shipped roles may
-// be dispatched. The engine's built-ins (general-purpose can itself delegate,
-// Explore, Plan) and unknown types (which fall back to general-purpose) are
+// Depth is locked structurally, not by prompt: only the four shipped roles may
+// be dispatched. Built-in types (general-purpose can itself delegate, Explore,
+// Plan) and unknown types (which may fall back to upstream defaults) are
 // rejected here, before the engine sees them.
-// worker/reviewer are kept distinct from the Orca dispatch seats. Agent
-// definitions ship as agents/worker.md etc.
-const ALLOWED_SUBAGENT_TYPES = new Set(["worker", "reviewer"]);
+const ALLOWED_SUBAGENT_TYPES = ["worker", "reviewer", "researcher", "runner"] as const;
+const ALLOWED_SUBAGENT_TYPE_SET = new Set<string>(ALLOWED_SUBAGENT_TYPES);
 
 export function validateRunType(subagentType: unknown): string {
   if (typeof subagentType === "string") {
     const normalized = subagentType.trim().toLowerCase();
-    if (ALLOWED_SUBAGENT_TYPES.has(normalized)) return normalized;
+    if (ALLOWED_SUBAGENT_TYPE_SET.has(normalized)) return normalized;
   }
   throw new Error(
-    `subagent_type must be "worker" or "reviewer", got ${JSON.stringify(subagentType ?? null)}. ` +
-    "Built-in types (general-purpose, Explore, Plan) are disabled so dispatch depth stays locked: " +
-    "the orchestrator is the main session, worker does the work, reviewer checks it.",
+    `subagent_type must be one of "worker", "reviewer", "researcher", or "runner", got ${JSON.stringify(subagentType ?? null)}. ` +
+    "Built-in and unknown types are rejected before dispatch so delegation depth stays locked.",
   );
+}
+
+export const DEFAULT_RESEARCHER_TOOLS = [
+  "ext:pi-web-access-lean/web_access",
+  "ext:pi-web-access/web_search",
+  "ext:pi-web-access/source_check",
+  "ext:pi-web-access/fetch_content",
+  "ext:pi-web-access/get_search_content",
+];
+
+const EXT_SELECTOR = /^ext:[A-Za-z0-9][A-Za-z0-9._@-]*(?:\/[A-Za-z0-9][A-Za-z0-9._@-]*)?$/;
+const MCP_SELECTOR = /^mcp__[A-Za-z0-9][A-Za-z0-9_-]*(?:__[A-Za-z0-9*][A-Za-z0-9_*-]*)?$/;
+const isResearcherToolSelector = (value: unknown): value is string =>
+  typeof value === "string" && (EXT_SELECTOR.test(value) || MCP_SELECTOR.test(value));
+
+export function validateResearcherTools(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(
+      `researcherTools must be an array of ext: or mcp__ selectors, got ${JSON.stringify(value)}.`,
+    );
+  }
+  const invalid = value.filter((entry) => !isResearcherToolSelector(entry));
+  if (invalid.length > 0) {
+    throw new Error(
+      `researcherTools contains invalid selector(s): ${invalid.map((entry) => JSON.stringify(entry)).join(", ")}. ` +
+      "Each entry must be an ext:<extension>[/<tool>] or mcp__<tool> selector.",
+    );
+  }
+  return value as string[];
+}
+
+const RESEARCHER_GENERATED_MARKER = "<!-- pi-subagents-lean: generated from researcherTools -->";
+const RESEARCHER_SCOPE_SENTINEL = "ext:pi-web-access/__pi_subagents_lean_no_tools__";
+
+function researcherAgentTarget(): string {
+  return join(getAgentDir(), "agents", "researcher.md");
+}
+
+function readGeneratedResearcherAgent(): { target: string; content: string } | undefined {
+  const target = researcherAgentTarget();
+  try {
+    const content = readFileSync(target, "utf8");
+    return content.includes(RESEARCHER_GENERATED_MARKER) ? { target, content } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function removeGeneratedResearcherAgent(): void {
+  const generated = readGeneratedResearcherAgent();
+  if (!generated) return;
+  try {
+    unlinkSync(generated.target);
+  } catch { /* already gone */ }
+}
+
+function materializeResearcherAgent(tools: string[]): void {
+  const target = researcherAgentTarget();
+  let existing: string | undefined;
+  try {
+    existing = readFileSync(target, "utf8");
+  } catch { /* absent */ }
+  if (existing !== undefined && !existing.includes(RESEARCHER_GENERATED_MARKER)) {
+    throw new Error(
+      `researcherTools cannot be applied because ${target} already exists and was not generated by pi-subagents-lean; ` +
+      "remove that agent file or set its tools directly.",
+    );
+  }
+  const shipped = readFileSync(new URL("./agents/researcher.md", import.meta.url), "utf8");
+  const entries = ["read", "grep", "find", "ls", ...tools];
+  const hasExt = tools.some((entry) => entry.startsWith("ext:"));
+  const hasMcp = tools.some((entry) => entry.startsWith("mcp__"));
+  if (hasMcp && !hasExt) entries.push(RESEARCHER_SCOPE_SENTINEL);
+  let source = shipped.replace(/^tools:.*$/m, `tools: ${entries.join(", ")}`);
+  if (!hasExt && !hasMcp) source = source.replace(/^extensions:.*$/m, "extensions: false");
+  const content = `${source.replace(/\s*$/, "")}\n\n${RESEARCHER_GENERATED_MARKER}\n`;
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, content);
+}
+
+export function validateRunnerWorkspace(cwd: unknown): string {
+  if (typeof cwd !== "string" || !cwd.trim()) {
+    throw new Error("runner requires a caller-supplied Git worktree; no working directory was provided.");
+  }
+  let dir = resolve(cwd);
+  let gitPath: string | undefined;
+  while (true) {
+    const candidate = join(dir, ".git");
+    let stat: ReturnType<typeof statSync> | undefined;
+    try {
+      stat = statSync(candidate);
+    } catch { /* keep walking */ }
+    if (stat?.isDirectory()) {
+      throw new Error(`runner refuses to run in the main checkout ${dir}; supply a linked Git worktree.`);
+    }
+    if (stat?.isFile()) {
+      gitPath = candidate;
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      throw new Error(`runner requires a caller-supplied Git worktree; ${cwd} is not inside a Git worktree.`);
+    }
+    dir = parent;
+  }
+  const match = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(gitPath!, "utf8"));
+  if (!match) {
+    throw new Error(`runner requires a caller-supplied Git worktree; ${gitPath} is not a Git worktree link.`);
+  }
+  const gitDir = resolve(dir, match[1]);
+  if (!gitDir.split(sep).includes("worktrees")) {
+    throw new Error(`runner refuses to run outside a linked Git worktree; ${dir} points to ${gitDir}.`);
+  }
+  return cwd;
 }
 
 // Models primed on Task-style tools often omit op or pass input as an object; repair only unambiguous cases.
@@ -147,6 +250,7 @@ function prepareFacadeArguments(args: unknown): any {
 export interface SubagentsLeanConfig {
   maxActiveWorkers?: number;
   maxActiveReviewers?: number;
+  researcherTools?: string[];
 }
 
 function clampCap(value: unknown, fallback: number): number {
@@ -172,13 +276,23 @@ export function createSubagentsFacade(
 ): (pi: ExtensionAPI) => void {
   const maxActiveWorkers = clampCap(config.maxActiveWorkers, 2);
   const maxActiveReviewers = clampCap(config.maxActiveReviewers, 1);
+  const researcherTools = config.researcherTools === undefined
+    ? undefined
+    : validateResearcherTools(config.researcherTools);
+  if (researcherTools && JSON.stringify(researcherTools) !== JSON.stringify(DEFAULT_RESEARCHER_TOOLS)) {
+    materializeResearcherAgent(researcherTools);
+  } else {
+    removeGeneratedResearcherAgent();
+  }
   return (pi: ExtensionAPI): void => {
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
     const active = new Map<string, string>(); // agent id (or placeholder) -> subagent_type
     const resumed = new Set<string>(); // worker agent ids already resumed once
-    const activeCount = (type: string) =>
-      [...active.values()].filter((t) => t === type).length;
+    const activeCount = (type: string) => {
+      const reviewer = type === "reviewer";
+      return [...active.values()].filter((t) => (t === "reviewer") === reviewer).length;
+    };
     const releaseNotified = (text: unknown) => {
       if (typeof text !== "string") return;
       for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) active.delete(m[1]);
@@ -194,7 +308,7 @@ export function createSubagentsFacade(
       description: "Run or inspect subagents through one tool; use help for advanced parameters.",
       parameters: FACADE_PARAMETERS,
       promptGuidelines: [
-        "subagent: op=run requires prompt, description (3-5 words), and subagent_type. Dispatch worker/reviewer by task file path only (docs/tasks/<name>.md), not by restating requirements.",
+        "subagent: op=run requires prompt (<=280 chars: goal, scope, acceptance criteria), description (3-5 words), and subagent_type (worker/reviewer/researcher/runner).",
         "subagent: result and steer need agent_id; steer needs message. Direct fields override input.",
         `subagent: foreground by default; parallel workers up to ${maxActiveWorkers} active via run_in_background:true, await notifications. Reviewer serial, one active. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
       ],
@@ -284,6 +398,7 @@ export function createSubagentsFacade(
         if (params.op === "run") {
           routedParams.subagent_type = validateRunType(routedParams.subagent_type);
           validateRunPrompt(routedParams.prompt);
+          if (routedParams.subagent_type === "runner") validateRunnerWorkspace(ctx?.cwd);
           // Default to foreground: one-shot dispatch returns inline instead of
           // costing an extra result round-trip. Parallel dispatch opts in with
           // run_in_background: true.
@@ -298,7 +413,7 @@ export function createSubagentsFacade(
           if (routedParams.resume !== undefined) {
             resumeId = String(routedParams.resume);
             if (routedParams.subagent_type !== "worker") {
-              throw new Error("resume is worker-only; reviewer always runs fresh.");
+              throw new Error("resume is worker-only; reviewer, researcher, and runner always run fresh.");
             }
             if (resumed.has(resumeId)) {
               throw new Error(`worker ${resumeId} was already resumed once; dispatch fresh for further rework.`);

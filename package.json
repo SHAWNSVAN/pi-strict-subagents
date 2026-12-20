@@ -2,7 +2,7 @@
   "name": "pi-subagents-lean",
   "version": "0.27.0",
   "type": "module",
-  "description": "Generic three-layer subagents for Pi (coordinator -> orchestrator -> worker + reviewer), file-based handoff, one compact tool. Personal fork of kunkun9527/pi-subagents-lean.",
+  "description": "Self-contained Pi subagents with four fixed roles (worker, reviewer, researcher, runner), least-privilege tools, and one compact tool. Personal fork of kunkun9527/pi-subagents-lean.",
   "license": "MIT",
   "author": "SHAWNSVAN",
   "repository": {
@@ -23,7 +23,6 @@
   "files": [
     "index.ts",
     "agents",
-    "docs",
     "README.md",
     "README_zh-CN.md",
     "LICENSE"

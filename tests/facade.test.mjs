@@ -4,13 +4,18 @@ import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const jiti = createJiti(import.meta.url, { moduleCache: false });
 const extensionModule = await jiti.import(fileURLToPath(new URL("../index.ts", import.meta.url)));
-const { createSubagentsFacade } = extensionModule;
+const { createSubagentsFacade, DEFAULT_RESEARCHER_TOOLS } = extensionModule;
+const tempRoots = [];
+process.on("exit", () => {
+  for (const root of tempRoots) rmSync(root, { recursive: true, force: true });
+});
 
 function makeFakeUpstream(calls = []) {
   return (pi) => {
@@ -86,6 +91,24 @@ function makePi() {
   return pi;
 }
 
+function createWorktreeFixture() {
+  const root = mkdtempSync(join(tmpdir(), "subagents-lean-worktree-"));
+  tempRoots.push(root);
+  const main = join(root, "main");
+  const linked = join(root, "linked");
+  mkdirSync(main);
+  execFileSync("git", ["init", "-q"], { cwd: main });
+  writeFileSync(join(main, "README.md"), "fixture\n");
+  execFileSync("git", ["add", "."], { cwd: main });
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-qm", "init"], { cwd: main });
+  execFileSync("git", ["worktree", "add", "-q", "--detach", linked], { cwd: main });
+  return { root, main, linked };
+}
+
+function makeLinkedWorktree() {
+  return createWorktreeFixture().linked;
+}
+
 test("registers one subagent facade over the upstream tools", () => {
   assert.equal(typeof createSubagentsFacade, "function");
   const pi = makePi();
@@ -121,7 +144,7 @@ test("uses enabled names from real pinned upstream initialization", () => {
       createSubagentsFacade()(pi);
       assert.deepEqual(pi.tools.map((tool) => tool.name), ["subagent"]);
       assert.equal(pi.tools[0].parameters.properties.subagent_type.description,
-        "Agent type: worker or reviewer.");
+        "Agent type: worker, reviewer, researcher, or runner.");
       assert.deepEqual(pi.tools[0].parameters.required, ["op"]);
     }
     for (const [index, name] of enabled.entries()) {
@@ -131,7 +154,7 @@ test("uses enabled names from real pinned upstream initialization", () => {
     const emptyPi = makePi();
     createSubagentsFacade()(emptyPi);
     assert.equal(emptyPi.tools[0].parameters.properties.subagent_type.description,
-      "Agent type: worker or reviewer.");
+      "Agent type: worker, reviewer, researcher, or runner.");
   } finally {
     process.chdir(cwd);
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -140,11 +163,11 @@ test("uses enabled names from real pinned upstream initialization", () => {
   }
 });
 
-test("subagent_type description lists only worker and reviewer", () => {
+test("subagent_type description lists the four fixed roles", () => {
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream())(pi);
   assert.equal(pi.tools[0].parameters.properties.subagent_type.description,
-    "Agent type: worker or reviewer.");
+    "Agent type: worker, reviewer, researcher, or runner.");
 });
 
 test("run rejects non-whitelisted subagent types before the engine", async () => {
@@ -156,14 +179,23 @@ test("run rejects non-whitelisted subagent types before the engine", async () =>
     await assert.rejects(
       facade.execute("call-x", { op: "run", prompt: "Inspect", description: "inspect", subagent_type },
         undefined, undefined, { cwd: "C:/work" }),
-      /must be "worker" or "reviewer"/,
+      /must be one of "worker", "reviewer", "researcher", or "runner"/,
     );
   }
+  await assert.rejects(
+    facade.execute("call-missing", { op: "run", prompt: "Inspect", description: "inspect" },
+      undefined, undefined, { cwd: "C:/work" }),
+    /worker.*reviewer.*researcher.*runner/s,
+  );
   assert.deepEqual(calls, []);
-  // case-insensitive, normalized to canonical lowercase
-  await facade.execute("call-ok", { op: "run", prompt: "Inspect", description: "inspect", subagent_type: "Reviewer" },
-    undefined, undefined, { cwd: "C:/work" });
-  assert.equal(calls[0].params.subagent_type, "reviewer");
+  for (const role of ["worker", "reviewer", "researcher", "runner"]) {
+    const cwd = role === "runner" ? makeLinkedWorktree() : "C:/work";
+    await facade.execute(`call-${role}`, {
+      op: "run", prompt: "Inspect", description: "inspect", subagent_type: role.toUpperCase(),
+    }, undefined, undefined, { cwd });
+    assert.equal(calls.at(-1).params.subagent_type, role);
+    pi.emit("turn_start");
+  }
 });
 
 test("run forwards common fields and the complete execution context to Agent", async () => {
@@ -363,7 +395,7 @@ test("workflow operation is not exposed", async () => {
   assert.equal(calls.length, 0);
 });
 
-test("run prompt validation enforces dispatch by file for long prompts", async () => {
+test("run prompt validation enforces one 280-character limit with path-free guidance", async () => {
   const calls = [];
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
@@ -372,46 +404,218 @@ test("run prompt validation enforces dispatch by file for long prompts", async (
     op: "run", prompt, description: "dispatch task", subagent_type: "worker",
   }, undefined, undefined, { cwd: "C:/work" });
 
-  // Short inline office/research dispatches stay allowed.
   await run("调研一下竞品定价并汇总成表");
-  // Long dispatch by task/Unit file path is allowed.
-  await run("按 docs/tasks/竞品调研.md 工作。" + "背景见任务文件。".repeat(20));
-  pi.emit("turn_start");
-  await run("按 docs/units/季度汇报.md 工作");
-  assert.equal(calls.length, 3);
+  await run(` ${'a'.repeat(280)} `);
+  assert.equal(calls.length, 2);
 
-  // Long restated requirements without a handoff path are rejected.
-  await assert.rejects(run("目标是完成季度汇报，范围包括……".repeat(30)), /dispatch by file/);
-  // A path does not license a long restatement riding along.
-  await assert.rejects(run("按 docs/tasks/x.md 工作。" + "另外还要注意很多细节。".repeat(60)), /dispatch by file/);
-  assert.equal(calls.length, 3);
+  for (const prompt of [
+    "a".repeat(281),
+    "按 docs/tasks/竞品调研.md 工作。" + "背景见任务文件。".repeat(40),
+    "按 docs/units/季度汇报.md 工作。" + "背景见任务文件。".repeat(40),
+  ]) {
+    await assert.rejects(run(prompt), (error) => {
+      assert.match(error.message, /too long/);
+      assert.match(error.message, /goal, scope, and acceptance criteria/);
+      assert.doesNotMatch(error.message, /docs\/|tasks|units|AGENTS\.md|HANDOFF/i);
+      return true;
+    });
+  }
+  assert.equal(calls.length, 2);
 });
 
-test("package ships worker and reviewer agents", async () => {
-  const { readFileSync, existsSync } = await import("node:fs");
+test("package ships the four self-contained agents and excludes docs", () => {
   const root = new URL("../", import.meta.url);
   const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
   assert.deepEqual(pkg.pi.subagents.agents, ["./agents"]);
   assert.ok(pkg.files.includes("agents"));
+  assert.equal(pkg.files.includes("docs"), false);
+  assert.equal(existsSync(new URL("docs", root)), false);
   const read = (name) => readFileSync(new URL(`agents/${name}.md`, root), "utf8");
   const worker = read("worker");
   const reviewer = read("reviewer");
+  const researcher = read("researcher");
+  const runner = read("runner");
   assert.equal(existsSync(new URL("agents/orchestrator.md", root)), false);
   assert.match(worker, /allowed_subagents: none/);
   assert.match(worker, /disallowed_tools: ask_user_question/);
   assert.match(reviewer, /allowed_subagents: none/);
-  assert.match(reviewer, /tools: read, grep, find, ls/);
-  for (const text of [worker, reviewer]) {
+  assert.match(reviewer, /tools: read, grep, find, ls\n/);
+  assert.match(reviewer, /extensions: false/);
+  assert.match(researcher, /^tools: read, grep, find, ls, ext:pi-web-access-lean\/web_access, ext:pi-web-access\/web_search, ext:pi-web-access\/source_check, ext:pi-web-access\/fetch_content, ext:pi-web-access\/get_search_content$/m);
+  assert.match(researcher, /extensions: true/);
+  assert.match(researcher, /来源|source/i);
+  assert.match(researcher, /无法进行 web 验证/);
+  assert.doesNotMatch(researcher, /^tools:.*\*/m);
+  assert.match(runner, /allowed_subagents: none/);
+  assert.doesNotMatch(runner, /^tools:/m);
+  for (const text of [worker, reviewer, researcher, runner]) {
     assert.doesNotMatch(text, /^model:/m);
+    assert.match(text, /allowed_subagents: none/);
     assert.match(text, /isolation: off/);
-  }
-  for (const rel of ["docs/roles/coordinator.md", "docs/roles/orchestrator.md",
-    "docs/roles/worker.md", "docs/roles/reviewer.md",
-    "docs/units/_template.md", "docs/tasks/_template.md"]) {
-    assert.ok(existsSync(new URL(rel, root)), rel);
+    assert.doesNotMatch(text, /docs\/(?:tasks|units|roles)|AGENTS\.md|docs\/HANDOFF\.md/);
   }
 });
 
+
+test("researcherTools defaults, overrides, and invalid values are visible", async () => {
+  const { loadCustomAgents } = await jiti.import("@tintinweb/pi-subagents/src/custom-agents.ts");
+  const root = mkdtempSync(join(tmpdir(), "subagents-lean-researcher-"));
+  tempRoots.push(root);
+  const project = join(root, "project");
+  const globalDir = join(root, "global");
+  mkdirSync(project);
+  mkdirSync(join(globalDir, "agents"), { recursive: true });
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const agentsDir = fileURLToPath(new URL("../agents", import.meta.url));
+  const load = () => loadCustomAgents(project, false, { packageDirs: [agentsDir], packageFiles: [] });
+  try {
+    process.env.PI_CODING_AGENT_DIR = globalDir;
+    const defaultResearcher = load().get("researcher");
+    assert.ok(defaultResearcher);
+    assert.deepEqual(defaultResearcher.builtinToolNames, ["read", "grep", "find", "ls"]);
+    assert.deepEqual(defaultResearcher.extSelectors, DEFAULT_RESEARCHER_TOOLS);
+    assert.equal(defaultResearcher.mcpToolPatterns, undefined);
+    assert.equal(defaultResearcher.allowedSubagents, undefined);
+
+    const override = ["ext:custom-web/search", "mcp__web__fetch"];
+    createSubagentsFacade(makeFakeUpstream(), { researcherTools: override })(makePi());
+    const overridden = load().get("researcher");
+    assert.ok(overridden);
+    assert.equal(overridden.sourcePath, join(globalDir, "agents", "researcher.md"));
+    assert.deepEqual(overridden.builtinToolNames, ["read", "grep", "find", "ls"]);
+    assert.deepEqual(overridden.extSelectors, ["ext:custom-web/search"]);
+    assert.deepEqual(overridden.mcpToolPatterns, ["mcp__web__fetch"]);
+
+    // Removing researcherTools must remove the generated override and restore the packaged default.
+    const generatedPath = join(globalDir, "agents", "researcher.md");
+    createSubagentsFacade(makeFakeUpstream(), {})(makePi());
+    assert.equal(existsSync(generatedPath), false);
+    const restored = load().get("researcher");
+    assert.ok(restored);
+    assert.equal(restored.sourcePath, join(agentsDir, "researcher.md"));
+    assert.deepEqual(restored.extSelectors, DEFAULT_RESEARCHER_TOOLS);
+    assert.equal(restored.mcpToolPatterns, undefined);
+
+    createSubagentsFacade(makeFakeUpstream(), { researcherTools: [] })(makePi());
+    const localOnly = load().get("researcher");
+    assert.ok(localOnly);
+    assert.equal(localOnly.extensions, false);
+    assert.deepEqual(localOnly.builtinToolNames, ["read", "grep", "find", "ls"]);
+    createSubagentsFacade(makeFakeUpstream(), {})(makePi());
+    assert.equal(existsSync(generatedPath), false);
+
+    // A user-authored researcher file at the same path is never removed or overwritten.
+    const userContent = "---\nname: researcher\ndescription: user custom researcher\n---\nUser custom prompt.\n";
+    writeFileSync(generatedPath, userContent);
+    createSubagentsFacade(makeFakeUpstream(), {})(makePi());
+    assert.equal(readFileSync(generatedPath, "utf8"), userContent);
+    assert.equal(load().get("researcher")?.systemPrompt, "User custom prompt.");
+    assert.throws(
+      () => createSubagentsFacade(makeFakeUpstream(), { researcherTools: override }),
+      /already exists/,
+    );
+    assert.equal(readFileSync(generatedPath, "utf8"), userContent);
+
+    const worker = load().get("worker");
+    assert.equal(worker.extSelectors, undefined);
+
+    for (const researcherTools of ["ext:foo", ["web_search"], ["ext:"], [42], ["ext:foo bar"]]) {
+      assert.throws(
+        () => createSubagentsFacade(makeFakeUpstream(), { researcherTools }),
+        /researcherTools/,
+      );
+    }
+  } finally {
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runner refuses non-Git directories and main checkouts, accepts linked worktrees", async () => {
+  const fixture = createWorktreeFixture();
+  const nonGit = mkdtempSync(join(tmpdir(), "subagents-lean-nongit-"));
+  tempRoots.push(nonGit);
+  try {
+    const calls = [];
+    const pi = makePi();
+    createSubagentsFacade(makeFakeUpstream(calls))(pi);
+    const facade = pi.tools[0];
+    const run = (cwd) => facade.execute("call-runner", {
+      op: "run", prompt: "Run tests", description: "run tests", subagent_type: "runner",
+    }, undefined, undefined, { cwd });
+
+    await assert.rejects(run(nonGit), /Git worktree/);
+    await assert.rejects(run(fixture.main), /main checkout/);
+    await assert.rejects(run(undefined), /Git worktree/);
+    assert.equal(calls.length, 0);
+
+    await run(fixture.linked);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params.subagent_type, "runner");
+    assert.equal(calls[0].params.run_in_background, false);
+  } finally {
+    rmSync(nonGit, { recursive: true, force: true });
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("researcher and runner share the worker concurrency pool", async () => {
+  const fixture = createWorktreeFixture();
+  let seq = 0;
+  const upstream = (pi) => {
+    for (const name of ["Agent", "get_subagent_result", "steer_subagent", "SubagentWorkflow"]) {
+      pi.registerTool({
+        name,
+        description: name,
+        parameters: name === "Agent"
+          ? Type.Object({ prompt: Type.String(), description: Type.String(), subagent_type: Type.String() })
+          : Type.Object({ agent_id: Type.String() }),
+        async execute() {
+          return { content: [{ type: "text", text: "bg" }], details: { agentId: `agent-${++seq}`, status: "background" } };
+        },
+      });
+    }
+  };
+  try {
+    const pi = makePi();
+    createSubagentsFacade(upstream, { maxActiveWorkers: 2 })(pi);
+    const facade = pi.tools[0];
+    const run = (role, callId) => facade.execute(callId, {
+      op: "run", prompt: "Inspect", description: "inspect", subagent_type: role,
+      run_in_background: true,
+    }, undefined, undefined, { cwd: role === "runner" ? fixture.linked : "C:/work" });
+    await run("worker", "call-w");
+    await run("researcher", "call-r");
+    await assert.rejects(run("runner", "call-run"), /concurrency limit/);
+    await run("reviewer", "call-v");
+    pi.emit("message_start", { message: { role: "custom", content: "<task-notification><task-id>agent-1</task-id></task-notification>" } });
+    await run("runner", "call-run-2");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("facade loads from an empty directory without project docs", () => {
+  const root = mkdtempSync(join(tmpdir(), "subagents-lean-empty-"));
+  tempRoots.push(root);
+  const cwd = process.cwd();
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.chdir(root);
+    process.env.PI_CODING_AGENT_DIR = join(root, "global");
+    const pi = makePi();
+    createSubagentsFacade(makeFakeUpstream())(pi);
+    assert.deepEqual(pi.tools.map((tool) => tool.name), ["subagent"]);
+    assert.equal(existsSync(join(root, "docs")), false);
+    assert.equal(existsSync(join(root, "AGENTS.md")), false);
+  } finally {
+    process.chdir(cwd);
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("help discloses the original operation schema without executing it", async () => {
   const calls = [];
