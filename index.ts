@@ -31,13 +31,103 @@ function decorateWithCollapsedDisplay<T extends CollapsedDisplayTool>(tool: T): 
 
 type CapturedTool = ToolDefinition<any, any, any>;
 type UpstreamExtension = (pi: ExtensionAPI) => void;
-type FacadeOperation = "run" | "result" | "steer" | "help";
+type FacadeOperation = "run" | "result" | "steer" | "reply" | "help";
+
+export const DEFAULT_CONTACT_TIMEOUT_MINUTES = 20;
+export const CONTACT_FOREGROUND_GUIDANCE =
+  "contact_supervisor 需要 run_in_background:true；前台请返回 blocked 说明卡点";
+const CONTACT_BRIDGE_KEY = Symbol.for("pi-subagents-lean.contact-supervisor.v1");
+const CONTACT_SUPERVISOR_DESCRIPTION =
+  "Ask the parent a blocked question and wait for its reply. Only background worker/runner runs may wait; foreground runs must return blocked instead.";
+const CONTACT_SUPERVISOR_PARAMETERS = Type.Object({
+  question: Type.String({ description: "One concrete question for the parent." }),
+  context: Type.Optional(Type.String({ description: "Concise context for the question." })),
+});
+
+type ContactOutcome =
+  | { status: "replied"; message: string }
+  | { status: "blocked"; reason: string }
+  | { status: "error"; message: string };
+
+type ContactBridge = {
+  contact(
+    sessionName: string,
+    question: string,
+    context: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<ContactOutcome>;
+};
+
+function contactOutcomeResult(outcome: ContactOutcome) {
+  if (outcome.status === "replied") {
+    return {
+      content: [{ type: "text" as const, text: `Supervisor reply:\n${outcome.message}` }],
+      details: { status: "replied" },
+    };
+  }
+  if (outcome.status === "error") {
+    return {
+      content: [{ type: "text" as const, text: outcome.message }],
+      details: { status: "error" },
+    };
+  }
+  const reasonText = outcome.reason === "timeout"
+    ? "parent reply timed out"
+    : `contact wait stopped (${outcome.reason})`;
+  return {
+    content: [{
+      type: "text" as const,
+      text: `Status: blocked\n${reasonText}. Return blocked and explain the blocker.`,
+    }],
+    details: { status: "blocked", reason: outcome.reason },
+  };
+}
+
+function registerContactSupervisorTool(pi: ExtensionAPI): void {
+  const cancels = new Set<() => void>();
+  pi.on("session_shutdown", () => {
+    for (const cancel of [...cancels]) cancel();
+  });
+  const tool: ToolDefinition<typeof CONTACT_SUPERVISOR_PARAMETERS, any, any> = {
+    name: "contact_supervisor",
+    label: "Contact Supervisor",
+    description: CONTACT_SUPERVISOR_DESCRIPTION,
+    parameters: CONTACT_SUPERVISOR_PARAMETERS,
+    async execute(_callId, params, signal, _onUpdate, ctx) {
+      const bridge = (globalThis as Record<PropertyKey, unknown>)[CONTACT_BRIDGE_KEY] as
+        | ContactBridge
+        | undefined;
+      const manager = (ctx as any)?.sessionManager;
+      const sessionName = manager?.getSessionName?.() ?? (ctx as any)?.sessionName;
+      if (!bridge || typeof sessionName !== "string" || !sessionName) {
+        return contactOutcomeResult({ status: "error", message: CONTACT_FOREGROUND_GUIDANCE });
+      }
+      const localAbort = new AbortController();
+      const abort = () => localAbort.abort();
+      const cancel = () => localAbort.abort();
+      cancels.add(cancel);
+      if (signal?.aborted) localAbort.abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+      try {
+        const outcome = await bridge.contact(sessionName, params.question, params.context, localAbort.signal);
+        return contactOutcomeResult(outcome);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return contactOutcomeResult({ status: "error", message: `${CONTACT_FOREGROUND_GUIDANCE} (${message})` });
+      } finally {
+        cancels.delete(cancel);
+        signal?.removeEventListener("abort", abort);
+      }
+    },
+  };
+  pi.registerTool(decorateWithCollapsedDisplay(tool));
+}
 
 const SUBAGENT_TYPE_HELP = 'Agent type: worker, reviewer, researcher, or runner.';
 const FACADE_PARAMETERS = Type.Object({
   op: Type.Unsafe<FacadeOperation>({
     type: "string",
-    enum: ["run", "result", "steer", "help"],
+    enum: ["run", "result", "steer", "reply", "help"],
   }),
   prompt: Type.Optional(Type.String({ description: "Task for run." })),
   description: Type.Optional(Type.String({ description: "3-5 word UI label for run." })),
@@ -78,7 +168,13 @@ function renderParams(params: Record<string, unknown>): Record<string, unknown> 
 }
 
 function getToolName(op: unknown): string {
-  return op === "result" ? "get_subagent_result" : op === "steer" ? "steer_subagent" : "Agent";
+  return op === "result"
+    ? "get_subagent_result"
+    : op === "steer"
+      ? "steer_subagent"
+      : op === "reply"
+        ? ""
+        : "Agent";
 }
 
 const MAX_RUN_PROMPT_CHARS = 280;
@@ -251,6 +347,7 @@ export interface SubagentsLeanConfig {
   maxActiveWorkers?: number;
   maxActiveReviewers?: number;
   researcherTools?: string[];
+  contactTimeoutMinutes?: number;
 }
 
 function clampCap(value: unknown, fallback: number): number {
@@ -258,15 +355,33 @@ function clampCap(value: unknown, fallback: number): number {
   return Number.isFinite(n) && n >= 1 && n <= 16 ? n : fallback;
 }
 
+export function resolveContactTimeoutMinutes(
+  config: Pick<SubagentsLeanConfig, "contactTimeoutMinutes"> = {},
+): number {
+  const value = config.contactTimeoutMinutes;
+  if (value === undefined) return DEFAULT_CONTACT_TIMEOUT_MINUTES;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  console.warn(
+    `[pi-subagents-lean] invalid contactTimeoutMinutes ${JSON.stringify(value)}; ` +
+    `falling back to ${DEFAULT_CONTACT_TIMEOUT_MINUTES}.`,
+  );
+  return DEFAULT_CONTACT_TIMEOUT_MINUTES;
+}
+
 function loadConfig(): SubagentsLeanConfig {
+  const target = join(homedir(), ".pi", "agent", "pi-subagents-lean.json");
   try {
-    const parsed = JSON.parse(readFileSync(
-      join(homedir(), ".pi", "agent", "pi-subagents-lean.json"), "utf8",
-    )) as unknown;
+    const parsed = JSON.parse(readFileSync(target, "utf8")) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as SubagentsLeanConfig;
     }
-  } catch { /* no config file: defaults */ }
+    console.warn(`[pi-subagents-lean] ignoring malformed config ${target}; using defaults.`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[pi-subagents-lean] ignoring malformed config ${target}: ${message}; using defaults.`);
+    }
+  }
   return {};
 }
 
@@ -276,6 +391,7 @@ export function createSubagentsFacade(
 ): (pi: ExtensionAPI) => void {
   const maxActiveWorkers = clampCap(config.maxActiveWorkers, 2);
   const maxActiveReviewers = clampCap(config.maxActiveReviewers, 1);
+  const contactTimeoutMs = resolveContactTimeoutMinutes(config) * 60_000;
   const researcherTools = config.researcherTools === undefined
     ? undefined
     : validateResearcherTools(config.researcherTools);
@@ -287,8 +403,148 @@ export function createSubagentsFacade(
   return (pi: ExtensionAPI): void => {
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
+    // Child sessions re-run the extension with upstream active in child context:
+    // upstream intentionally registers nothing there, so only the child tool is added.
+    if (tools.size === 0) {
+      registerContactSupervisorTool(pi);
+      return;
+    }
     const active = new Map<string, string>(); // agent id (or placeholder) -> subagent_type
     const resumed = new Set<string>(); // worker agent ids already resumed once
+    const knownAgents = new Set<string>();
+    const settledContacts = new Map<string, string>();
+    const pendingContacts = new Map<string, {
+      agentId: string;
+      subagentType: string;
+      resolve: (outcome: ContactOutcome) => void;
+      timer: ReturnType<typeof setTimeout>;
+      abortCleanup?: () => void;
+    }>();
+    const settlePending = (agentId: string, outcome: ContactOutcome) => {
+      const pending = pendingContacts.get(agentId);
+      if (!pending) return false;
+      clearTimeout(pending.timer);
+      pending.abortCleanup?.();
+      pendingContacts.delete(agentId);
+      settledContacts.set(
+        agentId,
+        outcome.status === "replied"
+          ? "replied"
+          : outcome.status === "blocked"
+            ? outcome.reason
+            : "error",
+      );
+      pending.resolve(outcome);
+      return true;
+    };
+    const settleBlocked = (agentId: string, reason: string) => {
+      settlePending(agentId, { status: "blocked", reason });
+      active.delete(agentId);
+    };
+    const replyToPending = (agentId: string, message: string) => {
+      if (pendingContacts.has(agentId)) {
+        settlePending(agentId, { status: "replied", message });
+        return {
+          content: [{ type: "text" as const, text: `Reply delivered to ${agentId}.` }],
+          details: { status: "replied", agentId },
+        };
+      }
+      const settled = settledContacts.get(agentId);
+      if (settled) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Error: question for agent ${agentId} is already settled (${settled}).`,
+          }],
+          details: { status: "error", error: "already_settled", agentId },
+        };
+      }
+      if (knownAgents.has(agentId) || active.has(agentId)) {
+        return {
+          content: [{ type: "text" as const, text: `Error: agent ${agentId} has no pending question.` }],
+          details: { status: "error", error: "no_pending_question", agentId },
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: `Error: unknown agent "${agentId}".` }],
+        details: { status: "error", error: "unknown_agent", agentId },
+      };
+    };
+    const resolveContactTarget = (sessionName: string) => {
+      for (const [agentId, subagentType] of active) {
+        if (subagentType !== "worker" && subagentType !== "runner") continue;
+        if (agentId.startsWith("pending:")) continue;
+        if (sessionName === `${subagentType}#${agentId.slice(0, 8)}` || sessionName === agentId) {
+          return { agentId, subagentType };
+        }
+      }
+      return undefined;
+    };
+    const contactBridge: ContactBridge = {
+      contact(sessionName, question, context, signal) {
+        const target = resolveContactTarget(sessionName);
+        if (!target) {
+          return Promise.resolve({ status: "error", message: CONTACT_FOREGROUND_GUIDANCE });
+        }
+        if (pendingContacts.has(target.agentId)) {
+          return Promise.resolve({
+            status: "error",
+            message: `agent ${target.agentId} already has a pending question.`,
+          });
+        }
+        if (signal?.aborted) {
+          active.delete(target.agentId);
+          return Promise.resolve({ status: "blocked", reason: "aborted" });
+        }
+        return new Promise<ContactOutcome>((resolve) => {
+          const agentId = target.agentId;
+          const timer = setTimeout(() => settleBlocked(agentId, "timeout"), contactTimeoutMs);
+          const pending = {
+            agentId,
+            subagentType: target.subagentType,
+            resolve,
+            timer,
+            abortCleanup: undefined as (() => void) | undefined,
+          };
+          pendingContacts.set(agentId, pending);
+          if (signal) {
+            const onAbort = () => settleBlocked(agentId, "aborted");
+            signal.addEventListener("abort", onAbort, { once: true });
+            pending.abortCleanup = () => signal.removeEventListener("abort", onAbort);
+          }
+          const failWake = (error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            console.warn(`[pi-subagents-lean] failed to wake supervisor for ${agentId}: ${message}`);
+            settleBlocked(agentId, "wake-failed");
+          };
+          try {
+            const lines = [
+              `子代理 ${agentId}（${target.subagentType}）正在等待父代理回复。`,
+              `问题：${question}`,
+              ...(context ? [`上下文：${context}`] : []),
+              `请调用 subagent({ op: "reply", agent_id: "${agentId}", message: "..." }) 回复。`,
+            ];
+            const wake = pi.sendMessage({
+              customType: "subagent-contact",
+              content: lines.join("\n"),
+              display: true,
+              details: {
+                agentId,
+                subagentType: target.subagentType,
+                question,
+                ...(context ? { context } : {}),
+              },
+            }, { deliverAs: "followUp", triggerTurn: true }) as unknown;
+            if (wake && typeof (wake as Promise<unknown>).catch === "function") {
+              (wake as Promise<unknown>).catch(failWake);
+            }
+          } catch (error) {
+            failWake(error);
+          }
+        });
+      },
+    };
+    (globalThis as Record<PropertyKey, unknown>)[CONTACT_BRIDGE_KEY] = contactBridge;
     const activeCount = (type: string) => {
       const reviewer = type === "reviewer";
       return [...active.values()].filter((t) => (t === "reviewer") === reviewer).length;
@@ -301,16 +557,33 @@ export function createSubagentsFacade(
     // triggerTurn while idle), never a user prompt: read both shapes.
     pi.on("message_start", (e) => { if (e.message.role === "custom") releaseNotified(e.message.content); });
     pi.on("before_agent_start", (e) => releaseNotified("prompt" in e ? e.prompt : e.message.content));
+    pi.on("session_shutdown", () => {
+      for (const agentId of [...pendingContacts.keys()]) settleBlocked(agentId, "shutdown");
+      active.clear();
+      resumed.clear();
+    });
+    const onAgentTerminal = (info: unknown) => {
+      const id = (info as { id?: unknown })?.id;
+      if (typeof id !== "string") return;
+      const status = (info as { status?: unknown })?.status;
+      if (pendingContacts.has(id)) settleBlocked(id, typeof status === "string" ? status : "stopped");
+      active.delete(id);
+    };
+    const events = (pi as any).events;
+    if (events && typeof events.on === "function") {
+      events.on("subagents:completed", onAgentTerminal);
+      events.on("subagents:failed", onAgentTerminal);
+    }
 
     const facadeTool: ToolDefinition<typeof FACADE_PARAMETERS, any, any> = {
       name: "subagent",
       label: "Subagent",
-      description: "Run or inspect subagents through one tool; use help for advanced parameters.",
+      description: "Subagents; help has full parameters.",
       parameters: FACADE_PARAMETERS,
       promptGuidelines: [
         "subagent: op=run requires prompt (<=280 chars: goal, scope, acceptance criteria), description (3-5 words), and subagent_type (worker/reviewer/researcher/runner).",
-        "subagent: result and steer need agent_id; steer needs message. Direct fields override input.",
-        `subagent: foreground by default; parallel workers up to ${maxActiveWorkers} active via run_in_background:true, await notifications. Reviewer serial, one active. If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
+        "subagent: reply needs agent_id and message to answer contact_supervisor; result/steer need agent_id; steer needs message. Direct fields override input.",
+        `subagent: foreground default; parallel workers up to ${maxActiveWorkers} via run_in_background:true, await notifications. Reviewer serial (one active). If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
       ],
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
@@ -364,20 +637,26 @@ export function createSubagentsFacade(
               ? "steer_subagent"
               : undefined;
           const helpTool = helpToolName ? tools.get(helpToolName) : undefined;
+          const replyHelp = `reply -> subagent\n\nReply to a background worker/runner waiting in contact_supervisor.\n\nParameters:\n${JSON.stringify({
+            type: "object",
+            required: ["op", "agent_id", "message"],
+            properties: {
+              op: { const: "reply" },
+              agent_id: { type: "string" },
+              message: { type: "string" },
+            },
+          }, null, 2)}`;
+          const contactHelp = `contact_supervisor -> child tool\n\n${CONTACT_SUPERVISOR_DESCRIPTION}\n\nParameters:\n${JSON.stringify(CONTACT_SUPERVISOR_PARAMETERS, null, 2)}`;
           const text = helpTool
             ? `${requested} -> ${helpToolName}\n\n${helpTool.description ?? ""}\n\nParameters:\n${JSON.stringify(helpTool.parameters, null, 2)}`
-            : params.input
-              ? `Unrecognized help input ${JSON.stringify(params.input)}. Use op=help with input "run", "result", or "steer" (JSON {"operation":"run"} also works).`
-              : "Subagent operations: run, result, steer. Use op=help with input set to one operation for its complete parameters.";
+            : requested === "reply"
+              ? replyHelp
+              : requested === "contact_supervisor"
+                ? contactHelp
+                : params.input
+                  ? `Unrecognized help input ${JSON.stringify(params.input)}. Use op=help with input "run", "result", "steer", "reply", or "contact_supervisor" (JSON {"operation":"run"} also works).`
+                  : "Subagent operations: run, result, steer, reply. Background worker/runner can call contact_supervisor to ask you a question; answer with op=reply, agent_id, message. Use op=help with input set to one operation for its complete parameters.";
           return { content: [{ type: "text", text }], details: {} };
-        }
-        const toolName = getToolName(params.op);
-        const target = tools.get(toolName);
-        if (!target) {
-          return {
-            content: [{ type: "text", text: `subagent operation is unavailable: ${params.op}` }],
-            details: {},
-          };
         }
         const { op: _op, input, ...common } = params;
         let advanced: Record<string, unknown> = {};
@@ -394,6 +673,23 @@ export function createSubagentsFacade(
           }
         }
         const routedParams: Record<string, any> = { ...advanced, ...common };
+        if (params.op === "reply") {
+          if (typeof routedParams.agent_id !== "string" || !routedParams.agent_id.trim()) {
+            throw new Error("subagent reply requires agent_id.");
+          }
+          if (typeof routedParams.message !== "string" || !routedParams.message.trim()) {
+            throw new Error("subagent reply requires message.");
+          }
+          return replyToPending(routedParams.agent_id.trim(), routedParams.message);
+        }
+        const toolName = getToolName(params.op);
+        const target = tools.get(toolName);
+        if (!target) {
+          return {
+            content: [{ type: "text", text: `subagent operation is unavailable: ${params.op}` }],
+            details: {},
+          };
+        }
         let resumeId: string | undefined;
         if (params.op === "run") {
           routedParams.subagent_type = validateRunType(routedParams.subagent_type);
@@ -458,6 +754,7 @@ export function createSubagentsFacade(
           const result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
           active.delete(placeholder);
           const agentId = result?.details?.agentId;
+          if (typeof agentId === "string" && agentId) knownAgents.add(agentId);
           if (routedParams.run_in_background && agentId) {
             active.set(agentId, routedParams.subagent_type);
           }

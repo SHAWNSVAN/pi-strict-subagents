@@ -116,7 +116,7 @@ test("registers one subagent facade over the upstream tools", () => {
 
   assert.deepEqual(pi.tools.map((tool) => tool.name), ["subagent"]);
   assert.deepEqual(pi.tools[0].parameters.required, ["op"]);
-  assert.deepEqual(pi.tools[0].parameters.properties.op.enum, ["run", "result", "steer", "help"]);
+  assert.deepEqual(pi.tools[0].parameters.properties.op.enum, ["run", "result", "steer", "reply", "help"]);
 });
 
 test("uses enabled names from real pinned upstream initialization", () => {
