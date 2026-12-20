@@ -15,7 +15,7 @@ Self-contained subagents for Pi: four fixed roles behind one compact tool. This 
 ## Install
 
 ```bash
-pi install npm:@shawsvan/pi-strict-subagents
+pi install npm:@shawn-svan/pi-strict-subagents
 # or
 pi install git:github.com/SHAWNSVAN/pi-strict-subagents
 ```

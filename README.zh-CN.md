@@ -15,7 +15,7 @@
 ## 安装
 
 ```bash
-pi install npm:@shawsvan/pi-strict-subagents
+pi install npm:@shawn-svan/pi-strict-subagents
 # 或
 pi install git:github.com/SHAWNSVAN/pi-strict-subagents
 ```

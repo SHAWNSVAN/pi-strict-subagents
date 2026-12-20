@@ -1,5 +1,5 @@
 {
-  "name": "pi-subagents-lean",
+  "name": "@shawn-svan/pi-strict-subagents",
   "version": "0.27.0",
   "type": "module",
   "description": "Self-contained Pi subagents with four fixed roles (worker, reviewer, researcher, runner), least-privilege tools, and one compact tool. Personal fork of kunkun9527/pi-subagents-lean.",
@@ -7,11 +7,11 @@
   "author": "SHAWNSVAN",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SHAWNSVAN/pi-subagents-lean.git"
+    "url": "git+https://github.com/SHAWNSVAN/pi-strict-subagents.git"
   },
-  "homepage": "https://github.com/SHAWNSVAN/pi-subagents-lean#readme",
+  "homepage": "https://github.com/SHAWNSVAN/pi-strict-subagents#readme",
   "bugs": {
-    "url": "https://github.com/SHAWNSVAN/pi-subagents-lean/issues"
+    "url": "https://github.com/SHAWNSVAN/pi-strict-subagents/issues"
   },
   "keywords": [
     "pi-package",
@@ -24,7 +24,7 @@
     "index.ts",
     "agents",
     "README.md",
-    "README_zh-CN.md",
+    "README.zh-CN.md",
     "LICENSE"
   ],
   "engines": {
@@ -62,5 +62,7 @@
       ]
     }
   },
-  "private": true
+  "publishConfig": {
+    "access": "public"
+  }
 }
