@@ -103,6 +103,7 @@ Optional user configuration is read from `~/.pi/agent/pi-subagents-lean.json`. M
 | --- | --- | --- |
 | `maxActiveWorkers` | `2` | Active-run cap for the shared `worker`/`researcher`/`runner` pool. Numbers are floored; the result must be between 1 and 16, or this default is used. |
 | `maxActiveReviewers` | `1` | Active-run cap for `reviewer`. Numbers are floored; the result must be between 1 and 16, or this default is used. |
+| `maxSubagentSpawnsPerRun` | `64` | Cumulative `op=run` dispatch limit for one user-triggered parent run. Must be a positive integer; invalid values warn and fall back to `64`. Resets on a new user request, not on internal retries, custom wakes, or completions; rejections and completions neither consume nor refund budget. |
 | `contactTimeoutMinutes` | `20` | Wait limit for a pending `contact_supervisor` question. Must be a positive finite number; non-positive or malformed values warn and fall back to `20`. |
 | `researcherTools` | built-in allowlist | Array of valid `ext:<extension>[/<tool>]` or `mcp__<tool>` selectors that replaces the researcher's web tool allowlist. Invalid values fail visibly. |
 
@@ -120,7 +121,7 @@ When `researcherTools` differs from the default, the facade materializes a gener
 
 ## Upstream and fork changes
 
-This project is a personal fork and is not affiliated with upstream. Upstream chain: [tintinweb/pi-subagents](https://github.com/tintinweb/pi-subagents) (engine, pinned `0.26.3`) → [kunkun9527/pi-subagents-lean](https://github.com/kunkun9527/pi-subagents-lean) (lean facade) → this fork. Engine documentation remains upstream; this README focuses on this fork.
+This project is a personal fork and is not affiliated with upstream. Upstream chain: [tintinweb/pi-subagents](https://github.com/tintinweb/pi-subagents) (engine, pinned `0.27.0`) → [kunkun9527/pi-subagents-lean](https://github.com/kunkun9527/pi-subagents-lean) (lean facade) → this fork. Engine documentation remains upstream; this README focuses on this fork.
 
 This fork makes the following changes to the upstream lean facade:
 

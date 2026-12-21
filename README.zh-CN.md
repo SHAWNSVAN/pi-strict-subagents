@@ -103,6 +103,7 @@ subagent({ op: "reply", agent_id: "<id>", message: "<answer>" })
 | --- | --- | --- |
 | `maxActiveWorkers` | `2` | 共享 `worker`/`researcher`/`runner` 池的活跃运行上限。数字先向下取整；取整后必须在 1 到 16 之间，否则使用默认值。 |
 | `maxActiveReviewers` | `1` | `reviewer` 活跃运行上限。数字先向下取整；取整后必须在 1 到 16 之间，否则使用默认值。 |
+| `maxSubagentSpawnsPerRun` | `64` | 单次用户触发的父运行中累计 `op=run` 派发上限。必须为正整数；非法值会警告并回退到 `64`。仅在新的用户请求开始时重置，内部重试、自定义唤醒和完成通知不重置；被拒绝的调用与完成都不会消耗或退还预算。 |
 | `contactTimeoutMinutes` | `20` | 等待中的 `contact_supervisor` 问题超时时间。必须为正有限数字；非正数或非法值会警告并回退到 `20`。 |
 | `researcherTools` | 内置允许列表 | 合法的 `ext:<extension>[/<tool>]` 或 `mcp__<tool>` selector 数组，用于替换 researcher 的 web 工具允许列表。非法值会明确报错。 |
 
@@ -120,7 +121,7 @@ ext:pi-web-access/get_search_content
 
 ## 上游与本 fork 的差异
 
-本项目是个人 fork，与上游无隶属关系。上游链：[tintinweb/pi-subagents](https://github.com/tintinweb/pi-subagents)（引擎，钉在 `0.26.3`）→ [kunkun9527/pi-subagents-lean](https://github.com/kunkun9527/pi-subagents-lean)（lean 外壳）→ 本 fork。引擎完整文档仍在上游；本 README 聚焦本 fork。
+本项目是个人 fork，与上游无隶属关系。上游链：[tintinweb/pi-subagents](https://github.com/tintinweb/pi-subagents)（引擎，钉在 `0.27.0`）→ [kunkun9527/pi-subagents-lean](https://github.com/kunkun9527/pi-subagents-lean)（lean 外壳）→ 本 fork。引擎完整文档仍在上游；本 README 聚焦本 fork。
 
 本 fork 相对上游 lean 外壳做了以下修改：
 

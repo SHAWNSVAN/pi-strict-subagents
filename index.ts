@@ -34,6 +34,7 @@ type UpstreamExtension = (pi: ExtensionAPI) => void;
 type FacadeOperation = "run" | "result" | "steer" | "reply" | "help";
 
 export const DEFAULT_CONTACT_TIMEOUT_MINUTES = 20;
+export const DEFAULT_MAX_SUBAGENT_SPAWNS_PER_RUN = 64;
 export const CONTACT_FOREGROUND_GUIDANCE =
   "contact_supervisor 需要 run_in_background:true；前台请返回 blocked 说明卡点";
 const CONTACT_BRIDGE_KEY = Symbol.for("pi-subagents-lean.contact-supervisor.v1");
@@ -372,6 +373,7 @@ function prepareFacadeArguments(args: unknown): any {
 export interface SubagentsLeanConfig {
   maxActiveWorkers?: number;
   maxActiveReviewers?: number;
+  maxSubagentSpawnsPerRun?: number;
   researcherTools?: string[];
   contactTimeoutMinutes?: number;
 }
@@ -392,6 +394,19 @@ export function resolveContactTimeoutMinutes(
     `falling back to ${DEFAULT_CONTACT_TIMEOUT_MINUTES}.`,
   );
   return DEFAULT_CONTACT_TIMEOUT_MINUTES;
+}
+
+export function resolveMaxSubagentSpawnsPerRun(
+  config: Pick<SubagentsLeanConfig, "maxSubagentSpawnsPerRun"> = {},
+): number {
+  const value = config.maxSubagentSpawnsPerRun;
+  if (value === undefined) return DEFAULT_MAX_SUBAGENT_SPAWNS_PER_RUN;
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  console.warn(
+    `[pi-subagents-lean] invalid maxSubagentSpawnsPerRun ${JSON.stringify(value)}; ` +
+    `falling back to ${DEFAULT_MAX_SUBAGENT_SPAWNS_PER_RUN}.`,
+  );
+  return DEFAULT_MAX_SUBAGENT_SPAWNS_PER_RUN;
 }
 
 function loadConfig(): SubagentsLeanConfig {
@@ -418,6 +433,7 @@ export function createSubagentsFacade(
   const maxActiveWorkers = clampCap(config.maxActiveWorkers, 2);
   const maxActiveReviewers = clampCap(config.maxActiveReviewers, 1);
   const contactTimeoutMs = resolveContactTimeoutMinutes(config) * 60_000;
+  const maxSubagentSpawnsPerRun = resolveMaxSubagentSpawnsPerRun(config);
   const researcherTools = config.researcherTools === undefined
     ? undefined
     : validateResearcherTools(config.researcherTools);
@@ -440,6 +456,7 @@ export function createSubagentsFacade(
     const knownAgents = new Set<string>();
     const settledContacts = new Map<string, string>();
     const parsedInputCache = new Map<string, ParsedFacadeInput>();
+    let spawnCount = 0;
     const removeAgentListeners: Array<() => void> = [];
     const pendingContacts = new Map<string, {
       agentId: string;
@@ -584,7 +601,10 @@ export function createSubagentsFacade(
     // Notifications are pi.sendMessage custom messages (steer while busy,
     // triggerTurn while idle), never a user prompt: read both shapes.
     pi.on("message_start", (e) => { if (e.message.role === "custom") releaseNotified(e.message.content); });
-    pi.on("before_agent_start", (e) => releaseNotified("prompt" in e ? e.prompt : e.message.content));
+    pi.on("before_agent_start", (e) => {
+      if (e.messageType === "user") spawnCount = 0;
+      releaseNotified("prompt" in e ? e.prompt : e.message.content);
+    });
     pi.on("session_shutdown", () => {
       for (const agentId of [...pendingContacts.keys()]) settleBlocked(agentId, "shutdown");
       active.clear();
@@ -592,6 +612,7 @@ export function createSubagentsFacade(
       knownAgents.clear();
       settledContacts.clear();
       parsedInputCache.clear();
+      spawnCount = 0;
       for (const remove of removeAgentListeners.splice(0)) remove();
     });
     const onAgentTerminal = (info: unknown) => {
@@ -779,6 +800,13 @@ export function createSubagentsFacade(
           }
           return result;
         }
+        if (spawnCount >= maxSubagentSpawnsPerRun) {
+          throw new Error(
+            `subagent spawn budget exhausted: ${spawnCount}/${maxSubagentSpawnsPerRun} spawns used in this user run; ` +
+            `raise maxSubagentSpawnsPerRun in ${join(homedir(), ".pi", "agent", "pi-subagents-lean.json")}.`,
+          );
+        }
+        spawnCount += 1;
         // Reserve the slot before dispatch so parallel calls in one message
         // cannot race past the cap; swap the placeholder for the real agent
         // id once a background run reports it.
