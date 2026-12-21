@@ -104,6 +104,8 @@ subagent({ op: "reply", agent_id: "<id>", message: "<answer>" })
 | `maxActiveWorkers` | `2` | 共享 `worker`/`researcher`/`runner` 池的活跃运行上限。数字先向下取整；取整后必须在 1 到 16 之间，否则使用默认值。 |
 | `maxActiveReviewers` | `1` | `reviewer` 活跃运行上限。数字先向下取整；取整后必须在 1 到 16 之间，否则使用默认值。 |
 | `maxSubagentSpawnsPerRun` | `64` | 单次用户触发的父运行中累计 `op=run` 派发上限。必须为正整数；非法值会警告并回退到 `64`。仅在新的用户请求开始时重置，内部重试、自定义唤醒和完成通知不重置；被拒绝的调用与完成都不会消耗或退还预算。 |
+| `gateTimeoutMinutes` | `10` | 每个宿主执行 runner gate 检查命令的超时时间。必须为正有限数字；非法值会警告并回退到 `10`。 |
+| `runnerGates` | 无 | 仓库级 runner gate 策略，以 Git canonical 绝对 common directory 为键。每项包含强制的 `defaults`（检查名）与 `checks`（名称到 shell 命令）。runner 高级输入 `{"checks":["name"]}` 只能在 defaults 之后追加去重后的已配置名称；原始命令、旧版 `gate`、未知名称、非法策略以及非 runner 的 `checks` 都在派发前拒绝。没有匹配策略或没有选中检查时明确为 unverified。 |
 | `contactTimeoutMinutes` | `20` | 等待中的 `contact_supervisor` 问题超时时间。必须为正有限数字；非正数或非法值会警告并回退到 `20`。 |
 | `researcherTools` | 内置允许列表 | 合法的 `ext:<extension>[/<tool>]` 或 `mcp__<tool>` selector 数组，用于替换 researcher 的 web 工具允许列表。非法值会明确报错。 |
 
@@ -115,6 +117,12 @@ ext:pi-web-access/web_search
 ext:pi-web-access/source_check
 ext:pi-web-access/fetch_content
 ext:pi-web-access/get_search_content
+```
+
+runner 策略示例（键为 Git canonical common directory；兄弟链接 worktree 共享该策略）：
+
+```json
+{"runnerGates":{"/project/.git":{"defaults":["test"],"checks":{"test":"npm test","lint":"npm run lint"}}}}
 ```
 
 `researcherTools` 与默认允许列表不同时，外壳会在 Pi agent 目录生成 `researcher.md`（默认路径为 `~/.pi/agent/agents/researcher.md`）。移除该配置或恢复默认允许列表时，会删除这个生成文件。用户自行编写的 `researcher.md` 不会被覆盖或删除；冲突的自定义配置会明确报错。

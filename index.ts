@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import subagents from "@tintinweb/pi-subagents/src/index.ts";
 import { Text } from "@earendil-works/pi-tui";
-import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 const COLLAPSED_DISPLAY_SERVICE = Symbol.for(
@@ -35,6 +35,7 @@ type FacadeOperation = "run" | "result" | "steer" | "reply" | "help";
 
 export const DEFAULT_CONTACT_TIMEOUT_MINUTES = 20;
 export const DEFAULT_MAX_SUBAGENT_SPAWNS_PER_RUN = 64;
+export const DEFAULT_GATE_TIMEOUT_MINUTES = 10;
 export const CONTACT_FOREGROUND_GUIDANCE =
   "contact_supervisor 需要 run_in_background:true；前台请返回 blocked 说明卡点";
 const CONTACT_BRIDGE_KEY = Symbol.for("pi-subagents-lean.contact-supervisor.v1");
@@ -312,7 +313,7 @@ function materializeResearcherAgent(tools: string[]): void {
   writeFileSync(target, content);
 }
 
-export function validateRunnerWorkspace(cwd: unknown): string {
+function resolveRunnerWorkspacePath(cwd: unknown): { worktreeRoot: string; commonDir: string } {
   if (typeof cwd !== "string" || !cwd.trim()) {
     throw new Error("runner requires a caller-supplied Git worktree; no working directory was provided.");
   }
@@ -345,7 +346,45 @@ export function validateRunnerWorkspace(cwd: unknown): string {
   if (!gitDir.split(sep).includes("worktrees")) {
     throw new Error(`runner refuses to run outside a linked Git worktree; ${dir} points to ${gitDir}.`);
   }
-  return cwd;
+  return {
+    worktreeRoot: realpathSync(dir),
+    commonDir: realpathSync(resolve(gitDir, "..", "..")),
+  };
+}
+
+export function validateRunnerWorkspace(cwd: unknown): string {
+  resolveRunnerWorkspacePath(cwd);
+  return cwd as string;
+}
+
+export async function resolveGitWorkspace(
+  pi: ExtensionAPI,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<{ worktreeRoot: string; commonDir: string }> {
+  const exec = (pi as unknown as { exec?: unknown }).exec;
+  if (typeof exec !== "function") return resolveRunnerWorkspacePath(cwd);
+  const run = async (args: string[]): Promise<string | undefined> => {
+    const result = await (exec as (command: string, args: string[], options: Record<string, unknown>) => Promise<unknown>)
+      .call(pi, "git", args, { cwd, signal });
+    if (result === undefined) return undefined;
+    const value = result as { stdout?: unknown; stderr?: unknown; code?: unknown; killed?: unknown };
+    if (typeof value.code !== "number") {
+      throw new Error(`git ${args.join(" ")} failed in ${cwd}: invalid exec result`);
+    }
+    if (value.killed || value.code !== 0) {
+      const detail = String(value.stderr ?? "").trim() || `exit ${value.code}`;
+      throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${detail}`);
+    }
+    return String(value.stdout ?? "").trim();
+  };
+  const common = await run(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const root = await run(["rev-parse", "--show-toplevel"]);
+  if (!common || !root) return resolveRunnerWorkspacePath(cwd);
+  return {
+    commonDir: realpathSync(resolve(cwd, common)),
+    worktreeRoot: realpathSync(resolve(cwd, root)),
+  };
 }
 
 // Models primed on Task-style tools often omit op or pass input as an object; repair only unambiguous cases.
@@ -370,12 +409,62 @@ function prepareFacadeArguments(args: unknown): any {
 // Active background runs are tracked by agent id and released on their
 // completion notification or a result lookup; caps are enforced here, not
 // by prompt. Fresh context; a worker may be resumed once, reviewers stay fresh.
+export interface RunnerGateConfig {
+  defaults: string[];
+  checks: Record<string, string>;
+}
+
 export interface SubagentsLeanConfig {
   maxActiveWorkers?: number;
   maxActiveReviewers?: number;
   maxSubagentSpawnsPerRun?: number;
   researcherTools?: string[];
   contactTimeoutMinutes?: number;
+  gateTimeoutMinutes?: number;
+  runnerGates?: Record<string, RunnerGateConfig>;
+}
+
+export interface SelectedRunnerCheck {
+  name: string;
+  command: string;
+}
+
+export interface RunnerWorktreeLease {
+  readonly root: string;
+  release(): void;
+}
+
+export interface RunnerWorktreeReservations {
+  reserve(root: string): RunnerWorktreeLease | undefined;
+  isReserved(root: string): boolean;
+  releaseAll(): void;
+}
+
+export function createRunnerWorktreeReservations(): RunnerWorktreeReservations {
+  const busy = new Map<string, symbol>();
+  return {
+    reserve(root: string) {
+      const key = realpathSync(root);
+      if (busy.has(key)) return undefined;
+      const token = Symbol(key);
+      busy.set(key, token);
+      let released = false;
+      return {
+        root: key,
+        release() {
+          if (released) return;
+          released = true;
+          if (busy.get(key) === token) busy.delete(key);
+        },
+      };
+    },
+    isReserved(root: string) {
+      return busy.has(realpathSync(root));
+    },
+    releaseAll() {
+      busy.clear();
+    },
+  };
 }
 
 function clampCap(value: unknown, fallback: number): number {
@@ -409,34 +498,162 @@ export function resolveMaxSubagentSpawnsPerRun(
   return DEFAULT_MAX_SUBAGENT_SPAWNS_PER_RUN;
 }
 
-function loadConfig(): SubagentsLeanConfig {
-  const target = join(homedir(), ".pi", "agent", "pi-subagents-lean.json");
+export function resolveGateTimeoutMinutes(
+  config: Pick<SubagentsLeanConfig, "gateTimeoutMinutes"> = {},
+): number {
+  const value = config.gateTimeoutMinutes;
+  if (value === undefined) return DEFAULT_GATE_TIMEOUT_MINUTES;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  console.warn(
+    `[pi-subagents-lean] invalid gateTimeoutMinutes ${JSON.stringify(value)}; ` +
+    `falling back to ${DEFAULT_GATE_TIMEOUT_MINUTES}.`,
+  );
+  return DEFAULT_GATE_TIMEOUT_MINUTES;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function resolveRunnerGatePolicy(
+  config: SubagentsLeanConfig,
+  configPath: string,
+  commonDir: string,
+  configError?: string,
+): { defaults: string[]; checks: Record<string, string> } | undefined {
+  if (configError) {
+    throw new Error(`invalid runner gate policy: malformed config ${configPath}: ${configError}`);
+  }
+  const gates = config.runnerGates;
+  if (gates === undefined) return undefined;
+  if (!isPlainObject(gates)) {
+    throw new Error(`invalid runner gate policy in ${configPath}: runnerGates must be an object keyed by canonical Git common directory.`);
+  }
+  const raw = gates[commonDir];
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error(`invalid runner gate policy for ${commonDir} in ${configPath}: expected { defaults, checks }.`);
+  }
+  if (!Array.isArray(raw.defaults)) {
+    throw new Error(`invalid runner gate policy for ${commonDir} in ${configPath}: defaults must be an array of check names.`);
+  }
+  const defaults: string[] = [];
+  for (const entry of raw.defaults) {
+    if (typeof entry !== "string" || !entry.trim()) {
+      throw new Error(`invalid runner gate policy for ${commonDir} in ${configPath}: default check names must be non-empty strings.`);
+    }
+    if (!defaults.includes(entry)) defaults.push(entry);
+  }
+  if (!isPlainObject(raw.checks)) {
+    throw new Error(`invalid runner gate policy for ${commonDir} in ${configPath}: checks must be an object mapping names to commands.`);
+  }
+  const checks: Record<string, string> = {};
+  for (const [name, command] of Object.entries(raw.checks)) {
+    if (!name.trim() || typeof command !== "string" || !command.trim()) {
+      throw new Error(`invalid runner gate policy for ${commonDir} in ${configPath}: check ${JSON.stringify(name)} must have a non-empty command string.`);
+    }
+    checks[name] = command;
+  }
+  for (const name of defaults) {
+    if (!(name in checks)) {
+      throw new Error(`invalid runner gate policy for ${commonDir} in ${configPath}: default check ${JSON.stringify(name)} is missing from checks.`);
+    }
+  }
+  return { defaults, checks };
+}
+
+export function selectRunnerGateChecks(
+  policy: { defaults: string[]; checks: Record<string, string> } | undefined,
+  requested: unknown,
+  configPath: string,
+  commonDir: string,
+): SelectedRunnerCheck[] {
+  const additions: string[] = [];
+  if (requested !== undefined) {
+    if (!Array.isArray(requested)) {
+      throw new Error(`subagent checks must be an array of named checks from ${configPath}.`);
+    }
+    for (const entry of requested) {
+      if (typeof entry !== "string" || !entry.trim()) {
+        throw new Error(`subagent checks entries must be non-empty check names from ${configPath}.`);
+      }
+      const name = entry.trim();
+      if (!additions.includes(name)) additions.push(name);
+    }
+  }
+  if (!policy && additions.length > 0) {
+    throw new Error(
+      `unknown runner checks ${additions.map((name) => JSON.stringify(name)).join(", ")}: ` +
+      `no runnerGates policy for ${commonDir} in ${configPath}.`,
+    );
+  }
+  const names = [...(policy?.defaults ?? [])];
+  for (const name of additions) {
+    if (!policy || !(name in policy.checks)) {
+      throw new Error(
+        `unknown runner check ${JSON.stringify(name)} for ${commonDir}; configure it in runnerGates checks in ${configPath}.`,
+      );
+    }
+    if (!names.includes(name)) names.push(name);
+  }
+  return names.map((name) => ({ name, command: policy!.checks[name] }));
+}
+
+export async function resolveRunnerGate(
+  pi: ExtensionAPI,
+  cwd: string,
+  options: {
+    config: SubagentsLeanConfig;
+    configPath: string;
+    configError?: string;
+    requestedChecks?: unknown;
+    signal?: AbortSignal;
+  },
+): Promise<{ worktreeRoot: string; commonDir: string; selected: SelectedRunnerCheck[] }> {
+  const workspace = await resolveGitWorkspace(pi, cwd, options.signal);
+  const policy = resolveRunnerGatePolicy(options.config, options.configPath, workspace.commonDir, options.configError);
+  const selected = selectRunnerGateChecks(policy, options.requestedChecks, options.configPath, workspace.commonDir);
+  return { ...workspace, selected };
+}
+
+function configFilePath(): string {
+  return join(homedir(), ".pi", "agent", "pi-subagents-lean.json");
+}
+
+function loadConfig(target: string = configFilePath()): { config: SubagentsLeanConfig; error?: string } {
   try {
     const parsed = JSON.parse(readFileSync(target, "utf8")) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as SubagentsLeanConfig;
+      return { config: parsed as SubagentsLeanConfig };
     }
     console.warn(`[pi-subagents-lean] ignoring malformed config ${target}; using defaults.`);
+    return { config: {}, error: "expected a JSON object" };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[pi-subagents-lean] ignoring malformed config ${target}: ${message}; using defaults.`);
+      return { config: {}, error: message };
     }
   }
-  return {};
+  return { config: {} };
 }
 
 export function createSubagentsFacade(
   upstream: UpstreamExtension = subagents,
-  config: SubagentsLeanConfig = loadConfig(),
+  config?: SubagentsLeanConfig,
 ): (pi: ExtensionAPI) => void {
-  const maxActiveWorkers = clampCap(config.maxActiveWorkers, 2);
-  const maxActiveReviewers = clampCap(config.maxActiveReviewers, 1);
-  const contactTimeoutMs = resolveContactTimeoutMinutes(config) * 60_000;
-  const maxSubagentSpawnsPerRun = resolveMaxSubagentSpawnsPerRun(config);
-  const researcherTools = config.researcherTools === undefined
+  const configPath = configFilePath();
+  const loaded = config === undefined ? loadConfig(configPath) : { config };
+  const configError = loaded.error;
+  const resolvedConfig = loaded.config;
+  const maxActiveWorkers = clampCap(resolvedConfig.maxActiveWorkers, 2);
+  const maxActiveReviewers = clampCap(resolvedConfig.maxActiveReviewers, 1);
+  const contactTimeoutMs = resolveContactTimeoutMinutes(resolvedConfig) * 60_000;
+  const maxSubagentSpawnsPerRun = resolveMaxSubagentSpawnsPerRun(resolvedConfig);
+  resolveGateTimeoutMinutes(resolvedConfig);
+  const researcherTools = resolvedConfig.researcherTools === undefined
     ? undefined
-    : validateResearcherTools(config.researcherTools);
+    : validateResearcherTools(resolvedConfig.researcherTools);
   if (researcherTools && JSON.stringify(researcherTools) !== JSON.stringify(DEFAULT_RESEARCHER_TOOLS)) {
     materializeResearcherAgent(researcherTools);
   } else {
@@ -456,6 +673,14 @@ export function createSubagentsFacade(
     const knownAgents = new Set<string>();
     const settledContacts = new Map<string, string>();
     const parsedInputCache = new Map<string, ParsedFacadeInput>();
+    const worktreeReservations = createRunnerWorktreeReservations();
+    const runnerLeases = new Map<string, RunnerWorktreeLease>();
+    const releaseRunnerLease = (key: string) => {
+      const lease = runnerLeases.get(key);
+      if (!lease) return;
+      runnerLeases.delete(key);
+      lease.release();
+    };
     let spawnCount = 0;
     const removeAgentListeners: Array<() => void> = [];
     const pendingContacts = new Map<string, {
@@ -596,7 +821,10 @@ export function createSubagentsFacade(
     };
     const releaseNotified = (text: unknown) => {
       if (typeof text !== "string" || !text.includes("<task-id>")) return;
-      for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) active.delete(m[1]);
+      for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) {
+        active.delete(m[1]);
+        releaseRunnerLease(m[1]);
+      }
     };
     // Notifications are pi.sendMessage custom messages (steer while busy,
     // triggerTurn while idle), never a user prompt: read both shapes.
@@ -607,6 +835,8 @@ export function createSubagentsFacade(
     });
     pi.on("session_shutdown", () => {
       for (const agentId of [...pendingContacts.keys()]) settleBlocked(agentId, "shutdown");
+      worktreeReservations.releaseAll();
+      runnerLeases.clear();
       active.clear();
       resumed.clear();
       knownAgents.clear();
@@ -621,6 +851,7 @@ export function createSubagentsFacade(
       const status = (info as { status?: unknown })?.status;
       if (pendingContacts.has(id)) settleBlocked(id, typeof status === "string" ? status : "stopped");
       active.delete(id);
+      releaseRunnerLease(id);
     };
     const events = (pi as any).events;
     if (events && typeof events.on === "function") {
@@ -705,8 +936,11 @@ export function createSubagentsFacade(
             },
           }, null, 2)}`;
           const contactHelp = `contact_supervisor -> child tool\n\n${CONTACT_SUPERVISOR_DESCRIPTION}\n\nParameters:\n${JSON.stringify(CONTACT_SUPERVISOR_PARAMETERS, null, 2)}`;
+          const runGateHelp = requested === "run"
+            ? "\n\nRunner advanced input (names only): {\"checks\":[\"name\"]} adds distinct named checks after the mandatory defaults from runnerGates in ~/.pi/agent/pi-subagents-lean.json. Raw commands, legacy gate, unknown names, invalid policy, and non-runner checks are rejected before dispatch; no policy or no selected checks means unverified."
+            : "";
           const text = helpTool
-            ? `${requested} -> ${helpToolName}\n\n${helpTool.description ?? ""}\n\nParameters:\n${JSON.stringify(helpTool.parameters, null, 2)}`
+            ? `${requested} -> ${helpToolName}\n\n${helpTool.description ?? ""}\n\nParameters:\n${JSON.stringify(helpTool.parameters, null, 2)}${runGateHelp}`
             : requested === "reply"
               ? replyHelp
               : requested === "contact_supervisor"
@@ -747,10 +981,22 @@ export function createSubagentsFacade(
           };
         }
         let resumeId: string | undefined;
+        let requestedChecks: unknown;
         if (params.op === "run") {
+          if (Object.prototype.hasOwnProperty.call(advanced, "gate") ||
+              Object.prototype.hasOwnProperty.call(routedParams, "gate")) {
+            throw new Error("subagent legacy gate input is rejected; configure named checks in runnerGates and use input {\"checks\":[\"name\"]}.");
+          }
           routedParams.subagent_type = validateRunType(routedParams.subagent_type);
           validateRunPrompt(routedParams.prompt);
           if (routedParams.subagent_type === "runner") validateRunnerWorkspace(ctx?.cwd);
+          if (Object.prototype.hasOwnProperty.call(routedParams, "checks")) {
+            if (routedParams.subagent_type !== "runner") {
+              throw new Error("subagent checks are runner-only; remove checks from non-runner runs.");
+            }
+            requestedChecks = routedParams.checks;
+            delete routedParams.checks;
+          }
           // Default to foreground: one-shot dispatch returns inline instead of
           // costing an extra result round-trip. Parallel dispatch opts in with
           // run_in_background: true.
@@ -797,33 +1043,70 @@ export function createSubagentsFacade(
               result?.details?.status !== "running" &&
               result?.details?.status !== "background") {
             active.delete(routedParams.agent_id);
+            releaseRunnerLease(routedParams.agent_id);
           }
           return result;
         }
+        const runnerAdmission = params.op === "run" && routedParams.subagent_type === "runner"
+          ? await resolveRunnerGate(pi, ctx?.cwd, {
+              config: resolvedConfig,
+              configPath,
+              configError,
+              requestedChecks,
+              signal,
+            })
+          : undefined;
         if (spawnCount >= maxSubagentSpawnsPerRun) {
           throw new Error(
             `subagent spawn budget exhausted: ${spawnCount}/${maxSubagentSpawnsPerRun} spawns used in this user run; ` +
-            `raise maxSubagentSpawnsPerRun in ${join(homedir(), ".pi", "agent", "pi-subagents-lean.json")}.`,
+            `raise maxSubagentSpawnsPerRun in ${configPath}.`,
           );
         }
+        const runnerLease = runnerAdmission
+          ? worktreeReservations.reserve(runnerAdmission.worktreeRoot)
+          : undefined;
+        if (runnerAdmission && !runnerLease) {
+          throw new Error(
+            `runner worktree ${runnerAdmission.worktreeRoot} is busy; wait for the active runner to reach a terminal state.`,
+          );
+        }
+        const gateDetails = runnerAdmission
+          ? {
+              verdict: "unverified" as const,
+              checks: runnerAdmission.selected.map((entry) => entry.name),
+              worktreeRoot: runnerAdmission.worktreeRoot,
+            }
+          : undefined;
         spawnCount += 1;
         // Reserve the slot before dispatch so parallel calls in one message
         // cannot race past the cap; swap the placeholder for the real agent
         // id once a background run reports it.
         const placeholder = `pending:${callId}`;
         active.set(placeholder, routedParams.subagent_type);
+        if (runnerLease) runnerLeases.set(placeholder, runnerLease);
         if (resumeId !== undefined) resumed.add(resumeId);
         try {
-          const result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
+          const rawResult = await target.execute(callId, routedParams, signal, onUpdate, ctx);
           active.delete(placeholder);
-          const agentId = result?.details?.agentId;
+          const result = gateDetails && rawResult
+            ? { ...rawResult, details: { ...(rawResult.details ?? {}), gate: gateDetails } }
+            : rawResult;
+          const agentId = rawResult?.details?.agentId;
           if (typeof agentId === "string" && agentId) knownAgents.add(agentId);
           if (routedParams.run_in_background && agentId) {
             active.set(agentId, routedParams.subagent_type);
+            const lease = runnerLeases.get(placeholder);
+            if (lease) {
+              runnerLeases.delete(placeholder);
+              runnerLeases.set(agentId, lease);
+            }
+          } else {
+            releaseRunnerLease(placeholder);
           }
           return result;
         } catch (error) {
           active.delete(placeholder);
+          releaseRunnerLease(placeholder);
           if (resumeId !== undefined) resumed.delete(resumeId);
           throw error;
         }

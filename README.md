@@ -104,8 +104,12 @@ Optional user configuration is read from `~/.pi/agent/pi-subagents-lean.json`. M
 | `maxActiveWorkers` | `2` | Active-run cap for the shared `worker`/`researcher`/`runner` pool. Numbers are floored; the result must be between 1 and 16, or this default is used. |
 | `maxActiveReviewers` | `1` | Active-run cap for `reviewer`. Numbers are floored; the result must be between 1 and 16, or this default is used. |
 | `maxSubagentSpawnsPerRun` | `64` | Cumulative `op=run` dispatch limit for one user-triggered parent run. Must be a positive integer; invalid values warn and fall back to `64`. Resets on a new user request, not on internal retries, custom wakes, or completions; rejections and completions neither consume nor refund budget. |
+| `gateTimeoutMinutes` | `10` | Timeout for each host-run runner gate check command. Must be a positive finite number; invalid values warn and fall back to `10`. |
+| `runnerGates` | none | Repository runner gate policy keyed by the canonical absolute Git common directory. Each entry has mandatory `defaults` (check names) and `checks` (name to shell command). Runner advanced input `{"checks":["name"]}` only adds distinct configured names after defaults; raw commands, legacy `gate`, unknown names, invalid policy, and non-runner `checks` are rejected before dispatch. No matching policy or no selected checks means unverified. |
 | `contactTimeoutMinutes` | `20` | Wait limit for a pending `contact_supervisor` question. Must be a positive finite number; non-positive or malformed values warn and fall back to `20`. |
 | `researcherTools` | built-in allowlist | Array of valid `ext:<extension>[/<tool>]` or `mcp__<tool>` selectors that replaces the researcher's web tool allowlist. Invalid values fail visibly. |
+
+| `runnerGates` | 无 | 仓库级 runner gate 策略，以 Git canonical 绝对 common directory 为键。每项包含强制的 `defaults`（检查名）与 `checks`（名称到 shell 命令）。runner 高级输入 `{"checks":["name"]}` 只能在 defaults 之后追加去重后的已配置名称；原始命令、旧版 `gate`、未知名称、非法策略以及非 runner 的 `checks` 都在派发前拒绝。没有匹配策略或没有选中检查时明确为 unverified。 |
 
 The default `researcherTools` allowlist is:
 
@@ -115,6 +119,12 @@ ext:pi-web-access/web_search
 ext:pi-web-access/source_check
 ext:pi-web-access/fetch_content
 ext:pi-web-access/get_search_content
+```
+
+Example runner policy (key is the canonical Git common directory; sibling linked worktrees share it):
+
+```json
+{"runnerGates":{"/project/.git":{"defaults":["test"],"checks":{"test":"npm test","lint":"npm run lint"}}}}
 ```
 
 When `researcherTools` differs from the default, the facade materializes a generated `researcher.md` in the Pi agent directory (`~/.pi/agent/agents/researcher.md` by default). Removing the override or restoring the default removes that generated file. A user-authored `researcher.md` is never overwritten or removed; conflicting custom configuration fails visibly.
