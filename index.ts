@@ -1030,6 +1030,97 @@ async function evaluateRunnerGate(
   };
 }
 
+const RUNNER_GATE_CHECK_VERDICTS = new Set(["passed", "failed", "timeout", "killed", "aborted", "error", "not-run"]);
+const RUNNER_GATE_INDEX_CONCLUSIONS = new Set(["unchanged", "changed", "unavailable", "unverified"]);
+
+function unverifiedRunnerGateEvidence(): RunnerGateEvidence {
+  return {
+    verdict: "unverified",
+    checks: [],
+    worktreeRoot: "",
+    startedAt: 0,
+    completedAt: null,
+    durationMs: 0,
+    index: { baseline: null, final: null, unchanged: false, conclusion: "unverified" },
+    results: [],
+  };
+}
+
+function normalizeStoredRunnerGateEvidence(raw: unknown): RunnerGateEvidence | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const verdict = value.verdict;
+  if (verdict !== "passed" && verdict !== "failed" && verdict !== "unverified") return undefined;
+  if (!Array.isArray(value.checks) || !value.checks.every((name) => typeof name === "string")) return undefined;
+  if (typeof value.worktreeRoot !== "string") return undefined;
+  const finite = (entry: unknown): entry is number => typeof entry === "number" && Number.isFinite(entry);
+  if (!finite(value.startedAt) || value.startedAt < 0) return undefined;
+  if (value.completedAt !== null && (!finite(value.completedAt) || value.completedAt < 0)) return undefined;
+  if (!finite(value.durationMs) || value.durationMs < 0) return undefined;
+  if (!value.index || typeof value.index !== "object" || Array.isArray(value.index)) return undefined;
+  const index = value.index as Record<string, unknown>;
+  if (index.baseline !== null && typeof index.baseline !== "string") return undefined;
+  if (index.final !== null && typeof index.final !== "string") return undefined;
+  if (typeof index.unchanged !== "boolean") return undefined;
+  if (typeof index.conclusion !== "string" || !RUNNER_GATE_INDEX_CONCLUSIONS.has(index.conclusion)) return undefined;
+  if (!Array.isArray(value.results)) return undefined;
+  const results: RunnerGateCheckEvidence[] = [];
+  for (const entry of value.results) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+    const check = entry as Record<string, unknown>;
+    if (typeof check.name !== "string") return undefined;
+    if (typeof check.verdict !== "string" || !RUNNER_GATE_CHECK_VERDICTS.has(check.verdict)) return undefined;
+    if (check.exitCode !== null && !finite(check.exitCode)) return undefined;
+    if (check.signal !== null && typeof check.signal !== "string") return undefined;
+    if (typeof check.killed !== "boolean" || typeof check.timedOut !== "boolean" || typeof check.interrupted !== "boolean") {
+      return undefined;
+    }
+    if (!finite(check.durationMs) || check.durationMs < 0) return undefined;
+    results.push({
+      name: check.name,
+      verdict: check.verdict as RunnerGateCheckEvidence["verdict"],
+      exitCode: check.exitCode as number | null,
+      signal: check.signal as string | null,
+      killed: check.killed,
+      timedOut: check.timedOut,
+      interrupted: check.interrupted,
+      durationMs: check.durationMs,
+    });
+  }
+  const checks = [...(value.checks as string[])];
+  const normalized: RunnerGateEvidence = {
+    verdict,
+    checks,
+    worktreeRoot: value.worktreeRoot,
+    startedAt: value.startedAt,
+    completedAt: value.completedAt as number | null,
+    durationMs: value.durationMs,
+    index: {
+      baseline: index.baseline as string | null,
+      final: index.final as string | null,
+      unchanged: index.unchanged,
+      conclusion: index.conclusion as RunnerGateIndexEvidence["conclusion"],
+    },
+    results,
+  };
+  if (verdict === "passed") {
+    if (normalized.completedAt === null) return undefined;
+    if (checks.length === 0 || results.length !== checks.length) return undefined;
+    if (normalized.index.conclusion !== "unchanged" || !normalized.index.unchanged || normalized.index.baseline === null
+      || normalized.index.final !== normalized.index.baseline) return undefined;
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i];
+      if (result.name !== checks[i] || result.verdict !== "passed" || result.exitCode !== 0
+        || result.killed || result.timedOut || result.interrupted) return undefined;
+    }
+  }
+  if (verdict === "failed" && normalized.completedAt === null) return undefined;
+  if (verdict === "unverified" || results.some((result) => result.interrupted || result.verdict === "aborted")) {
+    return { ...normalized, verdict: "unverified" };
+  }
+  return normalized;
+}
+
 function configFilePath(): string {
   return join(homedir(), ".pi", "agent", "pi-subagents-lean.json");
 }
@@ -1222,6 +1313,59 @@ export function createSubagentsFacade(
           }
         }
       } catch { /* no active branch */ }
+      return undefined;
+    };
+    const readBranchEntries = (context: unknown): any[] => {
+      try {
+        const entries = (context as any)?.sessionManager?.getBranch?.();
+        return Array.isArray(entries) ? entries : [];
+      } catch {
+        return [];
+      }
+    };
+    const recoverRunnerGate = (
+      requested: string,
+      resolvedId: string | undefined,
+      context: unknown,
+    ): GateOutcome | undefined => {
+      const records: any[] = [];
+      const gates: any[] = [];
+      for (const entry of readBranchEntries(context)) {
+        if (entry?.type !== "custom" || !entry.data) continue;
+        if (entry.customType === "subagents:record") records.push(entry.data);
+        else if (entry.customType === RUNNER_GATE_ENTRY_TYPE) gates.push(entry.data);
+      }
+      const wanted = requested.toLowerCase();
+      let agentId = resolvedId;
+      if (!agentId) {
+        for (let index = records.length - 1; index >= 0; index -= 1) {
+          if (records[index]?.id === requested) { agentId = requested; break; }
+        }
+      }
+      if (!agentId) {
+        for (let index = gates.length - 1; index >= 0; index -= 1) {
+          if (gates[index]?.agentId === requested) { agentId = requested; break; }
+        }
+      }
+      if (!agentId) {
+        for (let index = records.length - 1; index >= 0; index -= 1) {
+          const record = records[index];
+          const handle = typeof record?.handle === "string" ? record.handle.toLowerCase() : undefined;
+          const alias = typeof record?.alias === "string" ? record.alias.toLowerCase() : undefined;
+          if (handle === wanted || alias === wanted) { agentId = record.id; break; }
+        }
+      }
+      if (!agentId) return undefined;
+      for (let index = gates.length - 1; index >= 0; index -= 1) {
+        const gate = gates[index];
+        if (gate?.agentId !== agentId) continue;
+        const evidence = normalizeStoredRunnerGateEvidence(gate);
+        return { evidence: evidence ?? unverifiedRunnerGateEvidence(), diagnostic: "" };
+      }
+      const record = [...records].reverse().find((entry) => entry?.id === agentId);
+      if (record?.type === "runner") {
+        return { evidence: unverifiedRunnerGateEvidence(), diagnostic: "" };
+      }
       return undefined;
     };
     const filterNotificationDetails = (details: any): any => {
@@ -1513,6 +1657,7 @@ export function createSubagentsFacade(
           };
           state.final = outcome;
           state.lease.release();
+          if (state.agentId) persistRunnerGate(state.agentId, state.callId, outcome);
           state.resolveDone(outcome);
         }
       }
@@ -1758,6 +1903,8 @@ export function createSubagentsFacade(
             } else if (terminal) {
               active.delete(requested);
               releaseRunnerLease(requested);
+              const recovered = recoverRunnerGate(requested, resolvedId, ctx);
+              if (recovered) result = applyGateOutcome(result, recovered);
             }
           }
           return result;
