@@ -423,6 +423,24 @@ test("run prompt validation enforces one 280-character limit with path-free guid
   assert.equal(calls.length, 2);
 });
 
+test("installed 0.27.0 engine suppresses parent context files in replace mode", () => {
+  const root = new URL("../", import.meta.url);
+  const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+  assert.equal(pkg.dependencies["@tintinweb/pi-subagents"], "0.27.0");
+  const lock = JSON.parse(readFileSync(new URL("package-lock.json", root), "utf8"));
+  assert.equal(lock.packages[""].dependencies["@tintinweb/pi-subagents"], "0.27.0");
+  assert.equal(lock.packages["node_modules/@tintinweb/pi-subagents"].version, "0.27.0");
+  const installed = JSON.parse(readFileSync(
+    new URL("node_modules/@tintinweb/pi-subagents/package.json", root), "utf8",
+  ));
+  assert.equal(installed.version, "0.27.0");
+  const runner = readFileSync(
+    new URL("node_modules/@tintinweb/pi-subagents/src/agent-runner.ts", root), "utf8",
+  );
+  assert.match(runner, /noContextFiles:\s*true/);
+  assert.match(runner, /appendSystemPromptOverride:\s*\(\)\s*=>\s*\[\]/);
+});
+
 test("package ships the four self-contained agents and excludes docs", () => {
   const root = new URL("../", import.meta.url);
   const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));

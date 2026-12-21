@@ -262,6 +262,7 @@ test("background question wakes idle parent with followUp and reply unblocks chi
   assert.match(wake.message.content, /Which option\?/);
   assert.match(wake.message.content, /op:\s*"reply"/);
   assert.deepEqual(wake.options, { deliverAs: "followUp", triggerTurn: true });
+  assert.equal(await Promise.race([firstChild.then(() => true), tick().then(() => false)]), false);
 
   await assert.rejects(
     parent.facade.execute("reply-missing-message", { op: "reply", agent_id: firstId }, undefined, undefined, { cwd: "C:/work" }),
