@@ -3,8 +3,8 @@ import test from "node:test";
 import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -44,50 +44,7 @@ function createFixture() {
   return { root, main, linkedA, linkedB, commonDir, subdir };
 }
 
-function runProcess(command, args, options) {
-  return new Promise((resolve) => {
-    const proc = spawn(command, args, {
-      cwd: options.cwd,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let killed = false;
-    let settled = false;
-    const finish = (code, fallbackCode = 1) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", kill);
-      resolve({ stdout, stderr, code: typeof code === "number" ? code : fallbackCode, killed });
-    };
-    const kill = () => {
-      if (!killed) {
-        killed = true;
-        proc.kill("SIGTERM");
-        setTimeout(() => proc.kill("SIGKILL"), 50);
-      }
-    };
-    const timer = options.timeout > 0
-      ? setTimeout(kill, options.timeout)
-      : undefined;
-    if (options.signal) {
-      if (options.signal.aborted) kill();
-      else options.signal.addEventListener("abort", kill, { once: true });
-    }
-    proc.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
-    proc.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-    proc.on("error", (error) => {
-      stderr += error.message;
-      finish(1);
-    });
-    proc.on("close", (code) => finish(code ?? 0));
-  });
-}
-
 function makeFakePi(execState = {}) {
-  execState.calls ??= [];
   execState.sent ??= [];
   execState.appendEntries ??= [];
   execState.branchEntries ??= [];
@@ -111,29 +68,6 @@ function makeFakePi(execState = {}) {
     },
     appendEntry(customType, data) {
       execState.appendEntries.push({ customType, data });
-    },
-    async exec(command, args, options = {}) {
-      const entry = {
-        command,
-        args: [...args],
-        cwd: options.cwd,
-        timeout: options.timeout,
-        signal: options.signal,
-      };
-      execState.calls.push(entry);
-      if (command === "git") {
-        if (execState.failGit) {
-          return { stdout: "", stderr: "fatal: git unavailable", code: 128, killed: false };
-        }
-        if (execState.failWriteTree && args[0] === "write-tree") {
-          return { stdout: "", stderr: "fatal: index unavailable", code: 128, killed: false };
-        }
-        return runProcess(command, args, options);
-      }
-      if (execState.onShell) {
-        return execState.onShell({ command, args: [...args], options, entry });
-      }
-      return runProcess(command, args, options);
     },
     events: {
       on(channel, handler) {
@@ -262,13 +196,6 @@ function resultCall(parent, agentId, cwd = process.cwd()) {
   }, undefined, undefined, { cwd });
 }
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
 async function waitFor(check, message = "condition not met") {
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
@@ -290,11 +217,40 @@ function gateConfig(fixture, command = 'node -e "process.exit(0)"', extra = {}) 
   };
 }
 
+function controlledCommand(dir, name, options) {
+  const scriptPath = join(dir, `${name}.cjs`);
+  writeFileSync(scriptPath, `
+const fs = require("node:fs");
+const marker = ${JSON.stringify(options.marker)};
+if (marker) fs.appendFileSync(marker, "started\\n");
+const release = ${JSON.stringify(options.release)};
+const deadline = Date.now() + 8000;
+const timer = setInterval(() => {
+  if (fs.existsSync(release) || Date.now() > deadline) {
+    clearInterval(timer);
+    const stdout = ${JSON.stringify(options.stdout ?? "")};
+    const stderr = ${JSON.stringify(options.stderr ?? "")};
+    if (stdout) process.stdout.write(stdout);
+    if (stderr) process.stderr.write(stderr);
+    process.exit(${options.exitCode ?? 0});
+  }
+}, 10);
+`);
+  return `node ${JSON.stringify(scriptPath)}`;
+}
+
+function startedLines(marker) {
+  return existsSync(marker)
+    ? readFileSync(marker, "utf8").split("\n").filter(Boolean).length
+    : 0;
+}
+
 test("foreground gate runs in the linked worktree, checks baseline/final index, persists compact evidence, and hides checks from the child", async () => {
   const fixture = createFixture();
+  const marker = join(fixture.root, "foreground-ran.txt");
   const execState = {};
   const parent = makeParent(
-    gateConfig(fixture, 'node -e "process.stdout.write(\'gate-pass-output\')"'),
+    gateConfig(fixture, `node -e "require('fs').writeFileSync('${marker}','ran'); process.stdout.write('gate-pass-output')"`),
     execState,
   );
   let childResult;
@@ -317,14 +273,8 @@ test("foreground gate runs in the linked worktree, checks baseline/final index, 
   assert.match(childResult, /child ok/);
   assert.match(childResult, /Runner gate: passed/);
 
-  const gitCalls = execState.calls.filter((entry) => entry.command === "git");
-  const writeTreeCalls = gitCalls.filter((entry) => entry.args[0] === "write-tree");
-  assert.ok(writeTreeCalls.length >= 3, "baseline, post-child, and post-check git checks");
-  assert.ok(writeTreeCalls.every((entry) => entry.cwd === realpathSync(fixture.linkedA)));
-  const shellCalls = execState.calls.filter((entry) => entry.command !== "git");
-  assert.equal(shellCalls.length, 1);
-  assert.equal(shellCalls[0].cwd, realpathSync(fixture.linkedA));
-  assert.ok(shellCalls[0].args.at(-1).includes('node -e "process.stdout.write(\'gate-pass-output\')"'));
+  assert.equal(readFileSync(marker, "utf8"), "ran");
+  assert.equal(existsSync(join(fixture.subdir, "foreground-ran.txt")), false, "check ran in the worktree root");
 
   assert.equal(parent.calls.length, 1);
   assert.equal("checks" in parent.calls[0].params, false);
@@ -344,8 +294,11 @@ test("foreground gate runs in the linked worktree, checks baseline/final index, 
 
 test("failing foreground check retains child output, marks error, bounds visible output, and never puts logs in receipts", async () => {
   const fixture = createFixture();
-  const execState = { onShell: async () => ({ stdout: "x".repeat(6000), stderr: "failure detail", code: 7, killed: false }) };
-  const parent = makeParent(gateConfig(fixture, "failing-command"), execState);
+  const execState = {};
+  const parent = makeParent(
+    gateConfig(fixture, `node -e "process.stdout.write('x'.repeat(6000)); process.stderr.write('failure detail'); process.exit(7)"`),
+    execState,
+  );
   const result = await dispatch(parent, {}, fixture.linkedA);
   const text = result.content.map((entry) => entry.text).join("\n");
   assert.equal(result.isError, true);
@@ -405,33 +358,32 @@ test("staged-index change fails even when checks pass, and index is checked with
   assert.deepEqual(noChecks.details.gate.checks, []);
   assert.equal(noChecks.details.gate.verdict, "failed");
   assert.equal(noChecks.details.gate.index.conclusion, "changed");
-  assert.equal(noChecksState.calls.filter((entry) => entry.command !== "git").length, 0);
 });
 
 test("missing baseline blocks launch before dispatch and consumes no budget", async () => {
   const fixture = createFixture();
-  const execState = { failWriteTree: true };
-  const parent = makeParent(gateConfig(fixture, 'node -e "process.exit(0)"', { maxSubagentSpawnsPerRun: 1 }), execState);
-  await assert.rejects(() => dispatch(parent, {}, fixture.linkedA), /baseline|write-tree|index unavailable/i);
-  assert.equal(parent.calls.length, 0);
-  execState.failWriteTree = false;
+  const gitDir = realpathSync(git(fixture.linkedA, ["rev-parse", "--absolute-git-dir"]));
+  const indexPath = join(gitDir, "index");
+  rmSync(indexPath);
+  mkdirSync(indexPath);
+  const parent = makeParent(gateConfig(fixture, 'node -e "process.exit(0)"', { maxSubagentSpawnsPerRun: 1 }), {});
+  try {
+    await assert.rejects(() => dispatch(parent, {}, fixture.linkedA), /baseline|write-tree|index unavailable/i);
+    assert.equal(parent.calls.length, 0);
+  } finally {
+    rmSync(indexPath, { recursive: true, force: true });
+  }
+  git(fixture.linkedA, ["read-tree", "HEAD"]);
   const result = await dispatch(parent, {}, fixture.linkedA);
   assert.equal(result.details.gate.verdict, "passed");
 });
 
-test("timeout, kill, and caller abort fail the gate visibly", async () => {
+test("timeout, signal termination, and caller abort fail the gate visibly", async () => {
   const fragment = createFixture();
-  const timeoutState = {
-    onShell: ({ options }) => new Promise((resolve) => {
-      assert.ok(options.timeout > 0);
-      const timer = setTimeout(() => resolve({ stdout: "", stderr: "", code: 0, killed: true }), 30);
-      options.signal.addEventListener("abort", () => {
-        clearTimeout(timer);
-        resolve({ stdout: "", stderr: "", code: 0, killed: true });
-      }, { once: true });
-    }),
-  };
-  const timeoutParent = makeParent(gateConfig(fragment, "slow", { gateTimeoutMinutes: 0.0005 }), timeoutState);
+  const timeoutParent = makeParent(
+    gateConfig(fragment, 'node -e "setTimeout(()=>{}, 5000)"', { gateTimeoutMinutes: 0.002 }),
+    {},
+  );
   const timeout = await dispatch(timeoutParent, {}, fragment.linkedA);
   assert.equal(timeout.details.gate.verdict, "failed");
   assert.equal(timeout.details.gate.results[0].verdict, "timeout");
@@ -441,31 +393,25 @@ test("timeout, kill, and caller abort fail the gate visibly", async () => {
   assert.equal(timeout.details.status, "error");
 
   const killFixture = createFixture();
-  const killParent = makeParent(
-    gateConfig(killFixture, "killed"),
-    { onShell: async () => ({ stdout: "ok", stderr: "", code: 0, killed: true }) },
-  );
+  const killParent = makeParent(gateConfig(killFixture, "kill -TERM $$"), {});
   const killed = await dispatch(killParent, {}, killFixture.linkedA);
   assert.equal(killed.details.gate.verdict, "failed");
   assert.equal(killed.details.gate.results[0].verdict, "killed");
+  assert.equal(killed.details.gate.results[0].signal, "SIGTERM");
+  assert.equal(killed.details.gate.results[0].exitCode, null);
   assert.equal(killed.details.gate.results[0].killed, true);
-  assert.equal(killed.details.gate.results[0].exitCode, 0);
+  assert.equal(killed.details.gate.results[0].timedOut, false);
   assert.equal(killed.isError, true);
 
   const abortFixture = createFixture();
-  const started = deferred();
-  const abortState = {
-    onShell: ({ options }) => new Promise((resolve) => {
-      started.resolve();
-      options.signal.addEventListener("abort", () => {
-        resolve({ stdout: "", stderr: "", code: 0, killed: true });
-      }, { once: true });
-    }),
-  };
-  const abortParent = makeParent(gateConfig(abortFixture, "blocked"), abortState);
+  const marker = join(abortFixture.root, "abort-started.txt");
+  const abortParent = makeParent(
+    gateConfig(abortFixture, `node -e "require('fs').writeFileSync('${marker}','1'); setTimeout(()=>{}, 5000)"`),
+    {},
+  );
   const controller = new AbortController();
   const pending = dispatch(abortParent, {}, abortFixture.linkedA, controller.signal);
-  await started.promise;
+  await waitFor(() => existsSync(marker), "gate command did not start");
   controller.abort();
   const aborted = await pending;
   assert.equal(aborted.details.gate.verdict, "failed");
@@ -497,18 +443,12 @@ test("unavailable baseline leaves lease free and foreground child error is prese
 
 test("background gate holds notices through verdict, shares one execution with result by ID and handle, and releases only after verdict", async () => {
   const fixture = createFixture();
-  const shellGate = deferred();
-  const shellStarted = deferred();
-  let shellCount = 0;
-  const execState = {
-    onShell: async () => {
-      shellCount += 1;
-      shellStarted.resolve();
-      return shellGate.promise;
-    },
-  };
+  const marker = join(fixture.root, "bg-started.txt");
+  const release = join(fixture.root, "bg-release.txt");
+  const command = controlledCommand(fixture.root, "bg-gate", { marker, release });
   const hooks = {};
-  const parent = makeParent(gateConfig(fixture), execState, hooks);
+  const execState = {};
+  const parent = makeParent(gateConfig(fixture, command), execState, hooks);
   const first = await dispatch(parent, { run_in_background: true, name: "smoke" }, fixture.linkedA);
   assert.equal(first.details.status, "background");
   assert.equal(first.details.gate.verdict, "unverified");
@@ -517,8 +457,7 @@ test("background gate holds notices through verdict, shares one execution with r
   await assert.rejects(() => dispatch(parent, {}, fixture.subdir), /busy/i);
 
   parent.pi.events.emit("subagents:completed", { id: "agent-1", status: "completed" });
-  await shellStarted.promise;
-  assert.equal(shellCount, 1);
+  await waitFor(() => startedLines(marker) === 1, "gate command did not start");
   await assert.rejects(() => dispatch(parent, {}, fixture.subdir), /busy/i, "lease held until verdict");
 
   hooks.upstreamPi.sendMessage({
@@ -529,7 +468,7 @@ test("background gate holds notices through verdict, shares one execution with r
   }, { deliverAs: "steer", triggerTurn: true });
   assert.equal(execState.sent.length, 0, "early notice is held while gate runs");
 
-  shellGate.resolve({ stdout: "", stderr: "", code: 0, killed: false });
+  writeFileSync(release, "go");
   await waitFor(() => execState.sent.length === 1, "held notice is delivered after verdict");
   const notice = execState.sent[0].message;
   assert.equal(notice.details.gate.verdict, "passed");
@@ -537,28 +476,22 @@ test("background gate holds notices through verdict, shares one execution with r
 
   const byId = await resultCall(parent, "agent-1", fixture.linkedA);
   assert.equal(byId.details.gate.verdict, "passed");
-  assert.equal(shellCount, 1);
+  assert.equal(startedLines(marker), 1, "results share the single gate execution");
 
   const second = await dispatch(parent, { run_in_background: true, name: "smoke2" }, fixture.linkedA);
   assert.equal(second.details.agentId, "agent-2");
   parent.pi.events.emit("subagents:completed", { id: "agent-2", status: "completed" });
-  await shellStarted.promise;
+  await waitFor(() => startedLines(marker) === 2, "second gate command did not start");
   const byHandle = await resultCall(parent, "smoke2", fixture.linkedA);
   assert.equal(byHandle.details.gate.verdict, "passed");
-  assert.equal(shellCount, 2, "handle lookup shares the single gate execution");
-  shellGate.resolve({ stdout: "", stderr: "", code: 0, killed: false });
+  assert.equal(startedLines(marker), 2, "handle lookup shares the single gate execution");
 });
 
 test("result lookup before verdict cancels held outbox notice and queued lookup stays pending", async () => {
   const fixture = createFixture();
-  const shellGate = deferred();
-  const shellStarted = deferred();
-  const execState = {
-    onShell: async () => {
-      shellStarted.resolve();
-      return shellGate.promise;
-    },
-  };
+  const marker = join(fixture.root, "lookup-started.txt");
+  const release = join(fixture.root, "lookup-release.txt");
+  const command = controlledCommand(fixture.root, "lookup-gate", { marker, release });
   let terminal = false;
   const hooks = {
     onResult({ params }) {
@@ -571,18 +504,19 @@ test("result lookup before verdict cancels held outbox notice and queued lookup 
       };
     },
   };
-  const parent = makeParent(gateConfig(fixture), execState, hooks);
+  const execState = {};
+  const parent = makeParent(gateConfig(fixture, command), execState, hooks);
   const spawn = await dispatch(parent, { run_in_background: true, name: "handle-one" }, fixture.linkedA);
   assert.equal(spawn.details.agentId, "agent-1");
 
   const queued = await resultCall(parent, "agent-1", fixture.linkedA);
   assert.equal(queued.details.status, "queued");
   assert.equal(queued.details.gate.verdict, "unverified");
-  assert.equal(execState.calls.filter((entry) => entry.command !== "git").length, 0);
+  assert.equal(existsSync(marker), false, "gate did not run before terminal state");
 
   terminal = true;
   parent.pi.events.emit("subagents:completed", { id: "agent-1", status: "completed" });
-  await shellStarted.promise;
+  await waitFor(() => existsSync(marker), "gate command did not start");
   hooks.upstreamPi.sendMessage({
     customType: "subagent-notification",
     content: "<task-notification><task-id>agent-1</task-id>child done</task-notification>",
@@ -593,7 +527,7 @@ test("result lookup before verdict cancels held outbox notice and queued lookup 
 
   const lookup = resultCall(parent, "handle-one", fixture.linkedA);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  shellGate.resolve({ stdout: "", stderr: "", code: 0, killed: false });
+  writeFileSync(release, "go");
   const consumed = await lookup;
   assert.equal(consumed.details.gate.verdict, "passed");
   assert.equal(execState.sent.length, 0, "result lookup cancelled the held outbox notice");
@@ -601,19 +535,21 @@ test("result lookup before verdict cancels held outbox notice and queued lookup 
 
 test("mixed background batch waits for slow runner gate and decorates every detail once", async () => {
   const fixture = createFixture();
-  const shellGate = deferred();
-  const shellStarted = deferred();
-  const execState = {
-    onShell: async () => {
-      shellStarted.resolve();
-      return shellGate.promise;
-    },
-  };
+  const marker = join(fixture.root, "mixed-started.txt");
+  const release = join(fixture.root, "mixed-release.txt");
+  const command = controlledCommand(fixture.root, "mixed-gate", {
+    marker,
+    release,
+    exitCode: 2,
+    stdout: "bad",
+    stderr: "gate broke",
+  });
   const hooks = {};
-  const parent = makeParent(gateConfig(fixture), execState, hooks);
+  const execState = {};
+  const parent = makeParent(gateConfig(fixture, command), execState, hooks);
   await dispatch(parent, { run_in_background: true }, fixture.linkedA);
   parent.pi.events.emit("subagents:completed", { id: "agent-1", status: "completed" });
-  await shellStarted.promise;
+  await waitFor(() => existsSync(marker), "gate command did not start");
   hooks.upstreamPi.sendMessage({
     customType: "subagent-notification",
     content: "2 background tasks finished.",
@@ -626,7 +562,7 @@ test("mixed background batch waits for slow runner gate and decorates every deta
     },
   }, { deliverAs: "steer", triggerTurn: true });
   assert.equal(execState.sent.length, 0);
-  shellGate.resolve({ stdout: "bad", stderr: "gate broke", code: 2, killed: false });
+  writeFileSync(release, "go");
   await waitFor(() => execState.sent.length === 1, "mixed notice delivered after verdict");
   const details = execState.sent[0].message.details;
   assert.equal(details.id, "worker-9");
@@ -638,14 +574,9 @@ test("mixed background batch waits for slow runner gate and decorates every deta
 
 test("headless agent_before_settle waits for early completion and late gate verdict", async () => {
   const fixture = createFixture();
-  const shellGate = deferred();
-  const shellStarted = deferred();
-  const execState = {
-    onShell: async () => {
-      shellStarted.resolve();
-      return shellGate.promise;
-    },
-  };
+  const marker = join(fixture.root, "headless-started.txt");
+  const release = join(fixture.root, "headless-release.txt");
+  const command = controlledCommand(fixture.root, "headless-gate", { marker, release });
   const hooks = {
     beforeSettle(event) {
       return {
@@ -663,10 +594,11 @@ test("headless agent_before_settle waits for early completion and late gate verd
       };
     },
   };
-  const parent = makeParent(gateConfig(fixture), execState, hooks);
+  const execState = {};
+  const parent = makeParent(gateConfig(fixture, command), execState, hooks);
   await dispatch(parent, { run_in_background: true }, fixture.linkedA);
   parent.pi.events.emit("subagents:completed", { id: "agent-1", status: "completed" });
-  await shellStarted.promise;
+  await waitFor(() => existsSync(marker), "gate command did not start");
   let settled = false;
   const settlePromise = Promise.resolve(
     parent.emit("agent_before_settle", { entries: [], outcome: "completed" }, { mode: "print" }),
@@ -676,7 +608,7 @@ test("headless agent_before_settle waits for early completion and late gate verd
   });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(settled, false, "headless settle waits for gate");
-  shellGate.resolve({ stdout: "", stderr: "", code: 0, killed: false });
+  writeFileSync(release, "go");
   const result = await settlePromise;
   const entry = result.entries.find((item) => item.customType === "subagent-notification");
   assert.equal(entry.details.gate.verdict, "passed");

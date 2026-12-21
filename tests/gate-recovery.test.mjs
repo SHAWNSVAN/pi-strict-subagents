@@ -3,8 +3,8 @@ import test from "node:test";
 import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -40,41 +40,7 @@ function createFixture() {
   return { root, main, linkedA, commonDir };
 }
 
-function runProcess(command, args, options) {
-  return new Promise((resolve) => {
-    const proc = spawn(command, args, { cwd: options.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    let killed = false;
-    let settled = false;
-    const finish = (code, fallbackCode = 1) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", kill);
-      resolve({ stdout, stderr, code: typeof code === "number" ? code : fallbackCode, killed });
-    };
-    const kill = () => {
-      if (!killed) {
-        killed = true;
-        proc.kill("SIGTERM");
-        setTimeout(() => proc.kill("SIGKILL"), 50);
-      }
-    };
-    const timer = options.timeout > 0 ? setTimeout(kill, options.timeout) : undefined;
-    if (options.signal) {
-      if (options.signal.aborted) kill();
-      else options.signal.addEventListener("abort", kill, { once: true });
-    }
-    proc.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
-    proc.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-    proc.on("error", (error) => { stderr += error.message; finish(1); });
-    proc.on("close", (code) => finish(code ?? 0));
-  });
-}
-
 function makeFakePi(execState = {}) {
-  execState.calls ??= [];
   execState.sent ??= [];
   execState.appendEntries ??= [];
   execState.branchEntries ??= [];
@@ -95,11 +61,6 @@ function makeFakePi(execState = {}) {
     registerMessageRenderer: noOp,
     sendMessage(message, options) { execState.sent.push({ message, options }); },
     appendEntry(customType, data) { execState.appendEntries.push({ customType, data }); },
-    async exec(command, args, options = {}) {
-      execState.calls.push({ command, args: [...args], cwd: options.cwd, signal: options.signal });
-      if (execState.onShell && command !== "git") return execState.onShell({ command, args: [...args], options });
-      return runProcess(command, args, options);
-    },
     events: {
       on(channel, handler) {
         const list = eventHandlers.get(channel) ?? [];
@@ -273,8 +234,8 @@ function passedReceipt(overrides = {}) {
   };
 }
 
-async function dispatchForeground(fixture, execState) {
-  const parent = makeParent(gateConfig(fixture), execState);
+async function dispatchForeground(fixture, execState, config = gateConfig(fixture)) {
+  const parent = makeParent(config, execState);
   const result = await parent.facade.execute(`recovery-run-${++callSeq}`, {
     op: "run",
     prompt: "Run the gate task",
@@ -286,11 +247,15 @@ async function dispatchForeground(fixture, execState) {
 
 test("reload restores a passing runner gate receipt by ID and handle without running the gate again", async () => {
   const fixture = createFixture();
+  const marker = join(fixture.root, "reload-gate-ran.txt");
+  const config = gateConfig(fixture, `node -e "require('fs').appendFileSync('${marker}','x')"`);
   const first = {};
-  const { result, parent: firstParent } = await dispatchForeground(fixture, first);
+  const { result, parent: firstParent } = await dispatchForeground(fixture, first, config);
   assert.equal(result.details.gate.verdict, "passed");
+  assert.equal(readFileSync(marker, "utf8"), "x");
   const persisted = first.appendEntries.find((entry) => entry.customType === RUNNER_GATE_ENTRY_TYPE);
   assert.ok(persisted, "gate receipt was persisted");
+  rmSync(marker);
 
   const branchEntries = [
     recordEntry({ id: result.details.agentId }),
@@ -312,18 +277,21 @@ test("reload restores a passing runner gate receipt by ID and handle without run
   const byHandle = await resultCall(reloadParent, "handle-one", fixture.linkedA);
   assert.equal(byHandle.details.gate.verdict, "passed");
   assert.equal(byHandle.details.agentId, result.details.agentId);
-  assert.equal(reloadState.calls.filter((entry) => entry.command !== "git").length, 0, "no gate shell rerun");
-  assert.equal(reloadState.calls.filter((entry) => entry.command === "git").length, 0, "no gate index rerun");
+  assert.equal(existsSync(marker), false, "reload did not rerun the gate command");
   assert.equal(JSON.stringify(persisted.data).includes("output"), false);
 });
 
 test("reload restores a failing runner gate receipt as an error without exposing stored logs", async () => {
   const fixture = createFixture();
-  const first = {
-    onShell: async () => ({ stdout: "secret-gate-stdout", stderr: "secret-gate-stderr", code: 7, killed: false }),
-  };
-  const { result } = await dispatchForeground(fixture, first);
+  const marker = join(fixture.root, "reload-fail-ran.txt");
+  const config = gateConfig(
+    fixture,
+    `node -e "require('fs').appendFileSync('${marker}','x'); process.stdout.write('secret-gate-stdout'); process.stderr.write('secret-gate-stderr'); process.exit(7)"`,
+  );
+  const first = {};
+  const { result } = await dispatchForeground(fixture, first, config);
   assert.equal(result.details.gate.verdict, "failed");
+  assert.equal(readFileSync(marker, "utf8"), "x");
   const persisted = first.appendEntries.find((entry) => entry.customType === RUNNER_GATE_ENTRY_TYPE);
   assert.ok(persisted);
 
@@ -352,7 +320,7 @@ test("reload restores a failing runner gate receipt as an error without exposing
   assert.equal(byHandle.isError, true);
   assert.equal(JSON.stringify(byHandle).includes("secret-gate-stderr"), false);
   assert.equal(JSON.stringify(byHandle).includes("secret-gate-stdout"), false);
-  assert.equal(reloadState.calls.filter((entry) => entry.command !== "git").length, 0);
+  assert.equal(readFileSync(marker, "utf8"), "x", "reload did not rerun the gate command");
 });
 
 test("pending, malformed, missing, and duplicate runner receipts never pass after reload", async () => {
@@ -400,7 +368,37 @@ test("pending, malformed, missing, and duplicate runner receipts never pass afte
 
   const missing = await reload([record]);
   assert.equal(missing.result.details.gate.verdict, "unverified");
-  assert.equal(missing.state.calls.filter((entry) => entry.command !== "git").length, 0);
+});
+
+test("signal-terminated historical receipts never restore as passed", async () => {
+  const fixture = createFixture();
+  const state = {
+    branchEntries: [
+      recordEntry(),
+      {
+        type: "custom",
+        customType: RUNNER_GATE_ENTRY_TYPE,
+        data: passedReceipt({
+          results: [{
+            name: "test",
+            verdict: "passed",
+            exitCode: 0,
+            signal: "SIGTERM",
+            killed: false,
+            timedOut: false,
+            interrupted: false,
+            durationMs: 1,
+          }],
+        }),
+      },
+    ],
+  };
+  const parent = makeParent(gateConfig(fixture), state, {
+    onResult() { return savedResult("agent-1"); },
+  });
+  const result = await resultCall(parent, "agent-1", fixture.linkedA);
+  assert.equal(result.details.gate.verdict, "unverified");
+  assert.notEqual(result.isError, true);
 });
 
 test("cross-branch receipts do not leak into a branch without evidence", async () => {
@@ -443,7 +441,6 @@ test("session shutdown persists interrupted runner evidence that reloads as unve
   });
   const reloaded = await resultCall(reloadParent, started.details.agentId, fixture.linkedA);
   assert.equal(reloaded.details.gate.verdict, "unverified");
-  assert.equal(reloadState.calls.filter((entry) => entry.command !== "git").length, 0);
 });
 
 test("READMEs document branch-local gate recovery and package contents ship runtime files only", () => {

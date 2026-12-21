@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import subagents from "@tintinweb/pi-subagents/src/index.ts";
 import { Text } from "@earendil-works/pi-tui";
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -19,6 +19,90 @@ type CollapsedDisplayService = {
   readonly version: 1;
   decorate<T extends CollapsedDisplayTool>(tool: T): T;
 };
+
+interface ProcessOutcome {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  aborted: boolean;
+  error?: string;
+}
+
+const MAX_PROCESS_CAPTURE_CHARS = 16_384;
+const PROCESS_KILL_GRACE_MS = 500;
+
+function runCommandBoundary(
+  command: string,
+  args: string[],
+  options: { cwd: string; timeoutMs?: number; signal?: AbortSignal },
+): Promise<ProcessOutcome> {
+  return new Promise((resolve) => {
+    if (options.signal?.aborted) {
+      resolve({ stdout: "", stderr: "", code: null, signal: null, timedOut: false, aborted: true });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    const proc = spawn(command, args, {
+      cwd: options.cwd,
+      shell: false,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const append = (current: string, chunk: Buffer | string) => {
+      if (current.length >= MAX_PROCESS_CAPTURE_CHARS) return current;
+      return `${current}${chunk.toString()}`.slice(0, MAX_PROCESS_CAPTURE_CHARS);
+    };
+    const killTree = (signal: NodeJS.Signals) => {
+      if (!proc.pid) return;
+      try {
+        if (process.platform !== "win32") process.kill(-proc.pid, signal);
+        else proc.kill(signal);
+      } catch {
+        try { proc.kill(signal); } catch { /* already exited */ }
+      }
+    };
+    const terminate = () => {
+      killTree("SIGTERM");
+      forceKillTimer = setTimeout(() => killTree("SIGKILL"), PROCESS_KILL_GRACE_MS);
+      forceKillTimer.unref?.();
+    };
+    const onAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      terminate();
+    };
+    const finish = (code: number | null, signal: NodeJS.Signals | null, error?: string) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve({ stdout, stderr, code, signal, timedOut, aborted, error });
+    };
+    proc.stdout?.on("data", (chunk) => { stdout = append(stdout, chunk); });
+    proc.stderr?.on("data", (chunk) => { stderr = append(stderr, chunk); });
+    proc.on("error", (error) => {
+      if (!proc.pid) finish(null, null, error.message);
+      else stderr = append(stderr, error.message);
+    });
+    proc.on("close", (code, signal) => finish(code, signal));
+    if (options.signal) options.signal.addEventListener("abort", onAbort, { once: true });
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminate();
+      }, options.timeoutMs);
+    }
+  });
+}
 
 function decorateWithCollapsedDisplay<T extends CollapsedDisplayTool>(tool: T): T {
   const services = globalThis as unknown as Record<PropertyKey, unknown>;
@@ -371,30 +455,28 @@ export function validateRunnerWorkspace(cwd: unknown): string {
   return cwd as string;
 }
 
+async function runGit(cwd: string, args: string[], signal?: AbortSignal, context?: string): Promise<string> {
+  const result = await runCommandBoundary("git", args, { cwd, signal });
+  const label = `${context ? `${context}: ` : ""}git ${args.join(" ")} failed in ${cwd}`;
+  if (result.error) throw new Error(`${label}: ${result.error}`);
+  if (result.aborted) throw new Error(`${label}: aborted`);
+  if (result.signal !== null) throw new Error(`${label}: signal ${result.signal}`);
+  if (result.code !== 0) {
+    const detail = result.stderr.trim() || `exit ${result.code}`;
+    throw new Error(`${label}: ${detail}`);
+  }
+  const output = result.stdout.trim();
+  if (!output) throw new Error(`${label}: empty output`);
+  return output;
+}
+
 export async function resolveGitWorkspace(
-  pi: ExtensionAPI,
+  _pi: ExtensionAPI,
   cwd: string,
   signal?: AbortSignal,
 ): Promise<{ worktreeRoot: string; commonDir: string }> {
-  const exec = (pi as unknown as { exec?: unknown }).exec;
-  if (typeof exec !== "function") return resolveRunnerWorkspacePath(cwd);
-  const run = async (args: string[]): Promise<string | undefined> => {
-    const result = await (exec as (command: string, args: string[], options: Record<string, unknown>) => Promise<unknown>)
-      .call(pi, "git", args, { cwd, signal });
-    if (result === undefined) return undefined;
-    const value = result as { stdout?: unknown; stderr?: unknown; code?: unknown; killed?: unknown };
-    if (typeof value.code !== "number") {
-      throw new Error(`git ${args.join(" ")} failed in ${cwd}: invalid exec result`);
-    }
-    if (value.killed || value.code !== 0) {
-      const detail = String(value.stderr ?? "").trim() || `exit ${value.code}`;
-      throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${detail}`);
-    }
-    return String(value.stdout ?? "").trim();
-  };
-  const common = await run(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const root = await run(["rev-parse", "--show-toplevel"]);
-  if (!common || !root) return resolveRunnerWorkspacePath(cwd);
+  const common = await runGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal);
+  const root = await runGit(cwd, ["rev-parse", "--show-toplevel"], signal);
   return {
     commonDir: realpathSync(resolve(cwd, common)),
     worktreeRoot: realpathSync(resolve(cwd, root)),
@@ -734,44 +816,12 @@ function gateShellInvocation(command: string): { command: string; args: string[]
 }
 
 async function readGitTreeHash(
-  pi: ExtensionAPI,
+  _pi: ExtensionAPI,
   cwd: string,
   signal: AbortSignal | undefined,
   context: string,
 ): Promise<string> {
-  const exec = (pi as unknown as { exec?: unknown }).exec;
-  const localWriteTree = () => {
-    try {
-      const stdout = execFileSync("git", ["write-tree"], {
-        cwd,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      }).trim();
-      if (!stdout) throw new Error("empty output");
-      return stdout;
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`${context}: git write-tree failed in ${cwd}: ${detail}`);
-    }
-  };
-  if (typeof exec !== "function") return localWriteTree();
-  const result = await (exec as (command: string, args: string[], options: Record<string, unknown>) => Promise<unknown>)
-    .call(pi, "git", ["write-tree"], { cwd, signal });
-  if (result === undefined) return localWriteTree();
-  if (!result || typeof result !== "object") {
-    throw new Error(`${context}: git write-tree failed in ${cwd}: invalid exec result`);
-  }
-  const value = result as { stdout?: unknown; stderr?: unknown; code?: unknown; killed?: unknown };
-  if (typeof value.code !== "number") {
-    throw new Error(`${context}: git write-tree failed in ${cwd}: invalid exec result`);
-  }
-  if (value.killed || value.code !== 0) {
-    const detail = String(value.stderr ?? "").trim() || `exit ${value.code}`;
-    throw new Error(`${context}: git write-tree failed in ${cwd}: ${detail}`);
-  }
-  const hash = String(value.stdout ?? "").trim();
-  if (!hash) throw new Error(`${context}: git write-tree failed in ${cwd}: empty output`);
-  return hash;
+  return runGit(cwd, ["write-tree"], signal, context);
 }
 
 function gateSummary(evidence: RunnerGateEvidence, diagnostic = ""): string {
@@ -929,35 +979,25 @@ async function evaluateRunnerGate(
         });
         continue;
       }
-      const exec = (pi as unknown as { exec?: unknown }).exec;
       const checkStarted = Date.now();
-      const checkController = new AbortController();
-      const abortCheckFromGate = () => checkController.abort();
-      if (gateController.signal.aborted) checkController.abort();
-      else gateController.signal.addEventListener("abort", abortCheckFromGate, { once: true });
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        checkController.abort();
-      }, options.timeoutMs);
       let resultRecord: RunnerGateCheckEvidence;
       try {
-        if (typeof exec !== "function") throw new Error("host exec is unavailable");
         const invocation = gateShellInvocation(check.command);
-        const raw = await (exec as (command: string, args: string[], opts: Record<string, unknown>) => Promise<any>)
-          .call(pi, invocation.command, invocation.args, {
-            cwd: options.worktreeRoot,
-            signal: checkController.signal,
-            timeout: options.timeoutMs,
-          });
-        const killed = Boolean(raw?.killed);
-        const exitCode = typeof raw?.code === "number" ? raw.code : null;
-        const signalName = typeof raw?.signal === "string" ? raw.signal : null;
-        const interrupted = !timedOut && (interruptedByParent || gateController.signal.aborted);
+        const raw = await runCommandBoundary(invocation.command, invocation.args, {
+          cwd: options.worktreeRoot,
+          timeoutMs: options.timeoutMs,
+          signal: gateController.signal,
+        });
+        const timedOut = raw.timedOut;
+        const interrupted = !timedOut && (interruptedByParent || raw.aborted || gateController.signal.aborted);
+        const signalName = raw.signal;
+        const killed = timedOut || raw.aborted || signalName !== null;
+        const exitCode = raw.code;
         let verdict: RunnerGateCheckEvidence["verdict"];
         if (timedOut) verdict = "timeout";
         else if (interrupted) verdict = "aborted";
-        else if (killed) verdict = "killed";
+        else if (signalName !== null) verdict = "killed";
+        else if (raw.error) verdict = "error";
         else if (exitCode === 0) verdict = "passed";
         else if (exitCode === null) verdict = "error";
         else verdict = "failed";
@@ -975,29 +1015,27 @@ async function evaluateRunnerGate(
           const text = String(value ?? "").trim();
           return text.length > 600 ? `${text.slice(0, 600)}…` : text;
         };
-        const output = [boundStream(raw?.stdout), boundStream(raw?.stderr)]
+        const output = [boundStream(raw.stdout), boundStream(raw.stderr)]
           .filter(Boolean)
           .join("\n");
         if (output) appendDiagnostic(`${check.name}: ${output}`);
+        if (raw.error) appendDiagnostic(`${check.name}: ${raw.error}`);
         if (verdict === "timeout") appendDiagnostic(`${check.name}: timed out`);
         if (interrupted) appendDiagnostic(`${check.name}: interrupted`);
       } catch (error) {
-        const interrupted = !timedOut && (interruptedByParent || gateController.signal.aborted);
+        const interrupted = interruptedByParent || gateController.signal.aborted;
         const message = error instanceof Error ? error.message : String(error);
         resultRecord = {
           name: check.name,
-          verdict: timedOut ? "timeout" : interrupted ? "aborted" : "error",
+          verdict: interrupted ? "aborted" : "error",
           exitCode: null,
           signal: null,
           killed: false,
-          timedOut,
+          timedOut: false,
           interrupted,
           durationMs: Date.now() - checkStarted,
         };
         appendDiagnostic(`${check.name}: ${message}`);
-      } finally {
-        clearTimeout(timer);
-        gateController.signal.removeEventListener("abort", abortCheckFromGate);
       }
       results.push(resultRecord);
       if (resultRecord.timedOut || resultRecord.interrupted) stopRemaining = true;
@@ -1111,7 +1149,7 @@ function normalizeStoredRunnerGateEvidence(raw: unknown): RunnerGateEvidence | u
     for (let i = 0; i < results.length; i += 1) {
       const result = results[i];
       if (result.name !== checks[i] || result.verdict !== "passed" || result.exitCode !== 0
-        || result.killed || result.timedOut || result.interrupted) return undefined;
+        || result.signal !== null || result.killed || result.timedOut || result.interrupted) return undefined;
     }
   }
   if (verdict === "failed" && normalized.completedAt === null) return undefined;
@@ -1611,6 +1649,13 @@ export function createSubagentsFacade(
       const reviewer = type === "reviewer";
       return [...active.values()].filter((t) => (t === "reviewer") === reviewer).length;
     };
+    const concurrencyLimitError = (type: string, cap: number) => new Error(
+      type === "reviewer"
+        ? "reviewer runs are serial: one reviewer is already active. " +
+          "Wait for its result before dispatching the next review."
+        : `subagent concurrency limit: ${cap} workers already active. ` +
+          "Wait for one to finish before dispatching more.",
+    );
     const releaseNotified = (text: unknown) => {
       if (typeof text !== "string" || !text.includes("<task-id>")) return;
       for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) {
@@ -1861,13 +1906,7 @@ export function createSubagentsFacade(
             ? maxActiveReviewers
             : maxActiveWorkers;
           if (activeCount(routedParams.subagent_type) >= cap) {
-            throw new Error(
-              routedParams.subagent_type === "reviewer"
-                ? "reviewer runs are serial: one reviewer is already active. " +
-                  "Wait for its result before dispatching the next review."
-                : `subagent concurrency limit: ${cap} workers already active. ` +
-                  "Wait for one to finish before dispatching more.",
-            );
+            throw concurrencyLimitError(routedParams.subagent_type, cap);
           }
         }
         const validationErrors = [...Value.Errors(target.parameters, routedParams)];
@@ -1918,15 +1957,6 @@ export function createSubagentsFacade(
               signal,
             })
           : undefined;
-        const baselineIndex = runnerAdmission
-          ? await readGitTreeHash(pi, runnerAdmission.worktreeRoot, signal, "runner gate baseline unavailable")
-          : undefined;
-        if (spawnCount >= maxSubagentSpawnsPerRun) {
-          throw new Error(
-            `subagent spawn budget exhausted: ${spawnCount}/${maxSubagentSpawnsPerRun} spawns used in this user run; ` +
-            `raise maxSubagentSpawnsPerRun in ${configPath}.`,
-          );
-        }
         const runnerLease = runnerAdmission
           ? worktreeReservations.reserve(runnerAdmission.worktreeRoot)
           : undefined;
@@ -1934,6 +1964,27 @@ export function createSubagentsFacade(
           throw new Error(
             `runner worktree ${runnerAdmission.worktreeRoot} is busy; wait for the active runner to reach a terminal state.`,
           );
+        }
+        let baselineIndex: string | undefined;
+        try {
+          baselineIndex = runnerAdmission
+            ? await readGitTreeHash(pi, runnerAdmission.worktreeRoot, signal, "runner gate baseline unavailable")
+            : undefined;
+          const finalCap = routedParams.subagent_type === "reviewer"
+            ? maxActiveReviewers
+            : maxActiveWorkers;
+          if (activeCount(routedParams.subagent_type) >= finalCap) {
+            throw concurrencyLimitError(routedParams.subagent_type, finalCap);
+          }
+          if (spawnCount >= maxSubagentSpawnsPerRun) {
+            throw new Error(
+              `subagent spawn budget exhausted: ${spawnCount}/${maxSubagentSpawnsPerRun} spawns used in this user run; ` +
+              `raise maxSubagentSpawnsPerRun in ${configPath}.`,
+            );
+          }
+        } catch (error) {
+          runnerLease?.release();
+          throw error;
         }
         const dispatchStartedAt = Date.now();
         spawnCount += 1;

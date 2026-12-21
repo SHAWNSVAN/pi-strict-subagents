@@ -65,7 +65,8 @@ function isolateHome(config) {
   };
 }
 
-function makeFakePi(execState = { calls: [], failGit: false }) {
+function makeFakePi(execState = {}) {
+  execState.appendEntries ??= [];
   const tools = [];
   const handlers = new Map();
   const eventHandlers = new Map();
@@ -82,30 +83,7 @@ function makeFakePi(execState = { calls: [], failGit: false }) {
     registerShortcut: noOp,
     registerMessageRenderer: noOp,
     sendMessage: noOp,
-    async exec(command, args, options = {}) {
-      execState.calls.push({ command, args: [...args], cwd: options.cwd });
-      if (command !== "git") {
-        return { stdout: "", stderr: "", code: 0, killed: false };
-      }
-      if (execState.failGit) {
-        return { stdout: "", stderr: "fatal: git unavailable", code: 128, killed: false };
-      }
-      try {
-        const stdout = execFileSync(command, args, {
-          cwd: options.cwd,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        return { stdout, stderr: "", code: 0, killed: false };
-      } catch (error) {
-        return {
-          stdout: error.stdout?.toString?.() ?? "",
-          stderr: error.stderr?.toString?.() ?? String(error),
-          code: typeof error.status === "number" ? error.status : 1,
-          killed: false,
-        };
-      }
-    },
+    appendEntry(customType, data) { execState.appendEntries.push({ customType, data }); },
     events: {
       on(channel, handler) {
         const list = eventHandlers.get(channel) ?? [];
@@ -219,17 +197,26 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function waitFor(check, message = "condition not met") {
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await sleep(5);
+  }
+  assert.ok(check(), message);
+}
+
 test("runner resolves shared defaults from canonical common dir, dedupes additions, and keeps compact input clean", async () => {
   const fixture = createFixture();
   const home = isolateHome({
     runnerGates: {
       [fixture.commonDir]: {
         defaults: ["test", "test"],
-        checks: { test: "npm test", lint: "npm run lint", format: "npm run format" },
+        checks: { test: 'node -e "process.exit(0)"', lint: 'node -e "process.exit(0)"', format: 'node -e "process.exit(0)"' },
       },
     },
   });
-  const execState = { calls: [], failGit: false };
+  const execState = {};
   try {
     const parent = makeParent(undefined, execState);
     const first = await dispatch(parent, { input: JSON.stringify({ checks: ["lint", "lint", "test"] }) }, fixture.subdir);
@@ -240,9 +227,6 @@ test("runner resolves shared defaults from canonical common dir, dedupes additio
     assert.equal(parent.calls[0].params.subagent_type, "runner");
     assert.equal("checks" in parent.calls[0].params, false);
     assert.equal("gate" in parent.calls[0].params, false);
-    assert.ok(execState.calls.length > 0);
-    assert.equal(execState.calls[0].command, "git");
-    assert.equal(execState.calls[0].cwd, fixture.subdir);
 
     const sibling = await dispatch(parent, { input: JSON.stringify({ checks: ["format"] }) }, fixture.linkedB);
     assert.deepEqual(sibling.details.gate.checks, ["test", "format"]);
@@ -259,11 +243,11 @@ test("runner rejects unknown, raw-command, legacy gate, non-runner, and invalid 
     runnerGates: {
       [fixture.commonDir]: {
         defaults: ["test"],
-        checks: { test: "npm test" },
+        checks: { test: 'node -e "process.exit(0)"' },
       },
     },
   });
-  const execState = { calls: [], failGit: false };
+  const execState = {};
   try {
     const parent = makeParent(undefined, execState);
     const unknown = await rejection(dispatch(parent, { input: JSON.stringify({ checks: ["lint"] }) }, fixture.linkedA));
@@ -293,7 +277,7 @@ test("runner rejects unknown, raw-command, legacy gate, non-runner, and invalid 
       },
     });
     try {
-      const invalid = makeParent(undefined, { calls: [], failGit: false });
+      const invalid = makeParent(undefined, {});
       const error = await rejection(dispatch(invalid, {}, fixture.linkedA));
       assert.match(error.message, /default.*missing/i);
       assert.match(error.message, /pi-subagents-lean\.json/);
@@ -321,7 +305,7 @@ test("malformed, unreadable, and missing config produce path diagnostics and kee
   try {
     const malformed = isolateHome("{ not json");
     try {
-      const parent = makeParent(undefined, { calls: [], failGit: false });
+      const parent = makeParent(undefined, {});
       assert.ok(warnings.some((line) => /malformed config/.test(line) && line.includes(malformed.configPath)));
       const worker = await dispatch(parent, { subagent_type: "worker" }, fixture.linkedA);
       assert.equal(worker.details.status, "completed");
@@ -335,7 +319,7 @@ test("malformed, unreadable, and missing config produce path diagnostics and kee
     const unreadable = isolateHome(undefined);
     try {
       mkdirSync(unreadable.configPath, { recursive: true });
-      const parent = makeParent(undefined, { calls: [], failGit: false });
+      const parent = makeParent(undefined, {});
       const error = await rejection(dispatch(parent, {}, fixture.linkedA));
       assert.ok(error.message.includes(unreadable.configPath));
       assert.match(error.message, /malformed config|unreadable|EISDIR/i);
@@ -345,7 +329,7 @@ test("malformed, unreadable, and missing config produce path diagnostics and kee
 
     const missing = isolateHome(undefined);
     try {
-      const parent = makeParent(undefined, { calls: [], failGit: false });
+      const parent = makeParent(undefined, {});
       const result = await dispatch(parent, {}, fixture.linkedA);
       assert.deepEqual(result.details.gate.checks, []);
       assert.equal(result.details.gate.verdict, "unverified");
@@ -362,11 +346,12 @@ test("same-root runner stays busy until a real terminal event, then releases thr
   const home = isolateHome({
     maxSubagentSpawnsPerRun: 8,
     runnerGates: {
-      [fixture.commonDir]: { defaults: ["test"], checks: { test: "npm test" } },
+      [fixture.commonDir]: { defaults: ["test"], checks: { test: 'node -e "process.exit(0)"' } },
     },
   });
   try {
-    const parent = makeParent(undefined, { calls: [], failGit: false });
+    const state = {};
+    const parent = makeParent(undefined, state);
     const first = await dispatch(parent, { run_in_background: true }, fixture.linkedA);
     assert.equal(first.details.status, "background");
     assert.equal(first.details.agentId, "agent-1");
@@ -377,12 +362,12 @@ test("same-root runner stays busy until a real terminal event, then releases thr
     assert.equal(parent.calls.length, 1);
 
     parent.pi.events.emit("subagents:completed", { id: "agent-1", status: "completed" });
-    await sleep(20);
+    await waitFor(() => state.appendEntries.some((entry) => entry.data?.agentId === "agent-1"));
     const second = await dispatch(parent, { run_in_background: true }, fixture.linkedA);
     assert.equal(second.details.agentId, "agent-2");
 
     parent.pi.events.emit("subagents:completed", { id: "agent-2", status: "completed" });
-    await sleep(20);
+    await waitFor(() => state.appendEntries.some((entry) => entry.data?.agentId === "agent-2"));
     const third = await dispatch(parent, { run_in_background: true }, fixture.subdir);
     assert.equal(third.details.agentId, "agent-3");
 
@@ -407,15 +392,15 @@ test("same-root runner stays busy until a real terminal event, then releases thr
 
 test("distinct linked roots run concurrently with shared defaults; parallel same-root race admits one", async () => {
   const fixture = createFixture();
-  const home = isolateHome({
-    maxActiveWorkers: 2,
-    maxSubagentSpawnsPerRun: 2,
-    runnerGates: {
-      [fixture.commonDir]: { defaults: ["test"], checks: { test: "npm test" } },
-    },
-  });
+    const home = isolateHome({
+      maxActiveWorkers: 2,
+      maxSubagentSpawnsPerRun: 2,
+      runnerGates: {
+        [fixture.commonDir]: { defaults: ["test"], checks: { test: 'node -e "process.exit(0)"' } },
+      },
+    });
   try {
-    const parent = makeParent(undefined, { calls: [], failGit: false });
+    const parent = makeParent(undefined, {});
     const [a, b] = await Promise.all([
       dispatch(parent, { run_in_background: true }, fixture.linkedA),
       dispatch(parent, { run_in_background: true }, fixture.linkedB),
@@ -430,11 +415,12 @@ test("distinct linked roots run concurrently with shared defaults; parallel same
       maxActiveWorkers: 2,
       maxSubagentSpawnsPerRun: 2,
       runnerGates: {
-        [fixture.commonDir]: { defaults: ["test"], checks: { test: "npm test" } },
+        [fixture.commonDir]: { defaults: ["test"], checks: { test: 'node -e "process.exit(0)"' } },
       },
     });
     try {
-      const raceParent = makeParent(undefined, { calls: [], failGit: false });
+      const raceState = {};
+      const raceParent = makeParent(undefined, raceState);
       const outcomes = await Promise.allSettled([
         dispatch(raceParent, { run_in_background: true }, fixture.linkedA),
         dispatch(raceParent, { run_in_background: true }, fixture.subdir),
@@ -449,7 +435,7 @@ test("distinct linked roots run concurrently with shared defaults; parallel same
 
       const id = fulfilled[0].value.details.agentId;
       raceParent.pi.events.emit("subagents:completed", { id, status: "completed" });
-      await sleep(20);
+      await waitFor(() => raceState.appendEntries.some((entry) => entry.data?.agentId === id));
       await dispatch(raceParent, { run_in_background: true }, fixture.linkedA);
       const exhausted = await rejection(dispatch(raceParent, { run_in_background: true }, fixture.linkedB));
       assert.match(exhausted.message, /spawn budget exhausted/);
@@ -461,26 +447,76 @@ test("distinct linked roots run concurrently with shared defaults; parallel same
   }
 });
 
+test("parallel runners on distinct roots share maxActiveWorkers and a rejection consumes no budget", async () => {
+  const fixture = createFixture();
+  const home = isolateHome({
+    maxActiveWorkers: 1,
+    maxSubagentSpawnsPerRun: 2,
+    runnerGates: {
+      [fixture.commonDir]: { defaults: ["test"], checks: { test: 'node -e "process.exit(0)"' } },
+    },
+  });
+  const hooks = {
+    async onAgent({ nextId }) {
+      await sleep(60);
+      return {
+        content: [{ type: "text", text: "ok" }],
+        details: { status: "completed", agentId: nextId() },
+      };
+    },
+  };
+  try {
+    const parent = makeParent(undefined, undefined, hooks);
+    const outcomes = await Promise.allSettled([
+      dispatch(parent, {}, fixture.linkedA),
+      dispatch(parent, {}, fixture.linkedB),
+    ]);
+    const fulfilled = outcomes.filter((entry) => entry.status === "fulfilled");
+    const rejected = outcomes.filter((entry) => entry.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].reason.message, /concurrency limit/i);
+    assert.equal(parent.calls.length, 1, "rejected parallel runner never reached upstream");
+    assert.equal(fulfilled[0].value.details.gate.verdict, "passed");
+
+    const next = await dispatch(parent, {}, fixture.linkedA);
+    assert.equal(next.details.gate.verdict, "passed");
+    assert.equal(parent.calls.length, 2, "concurrency rejection consumed no budget");
+    const exhausted = await rejection(dispatch(parent, {}, fixture.linkedB));
+    assert.match(exhausted.message, /spawn budget exhausted/);
+    assert.match(exhausted.message, /2\/2/);
+  } finally {
+    home.restore();
+  }
+});
+
 test("git resolution failure rejects runner before dispatch and consumes no budget", async () => {
   const fixture = createFixture();
   const home = isolateHome({
     maxSubagentSpawnsPerRun: 1,
     runnerGates: {
-      [fixture.commonDir]: { defaults: ["test"], checks: { test: "npm test" } },
+      [fixture.commonDir]: { defaults: ["test"], checks: { test: 'node -e "process.exit(0)"' } },
     },
   });
-  const execState = { calls: [], failGit: true };
+  const originalPath = process.env.PATH;
+  const emptyBin = join(fixture.root, "empty-bin");
+  mkdirSync(emptyBin);
   try {
-    const parent = makeParent(undefined, execState);
-    const error = await rejection(dispatch(parent, {}, fixture.linkedA));
-    assert.match(error.message, /git/i);
-    assert.match(error.message, /failed/i);
-    assert.equal(parent.calls.length, 0);
-
-    execState.failGit = false;
+    const parent = makeParent(undefined, undefined);
+    process.env.PATH = emptyBin;
+    try {
+      const error = await rejection(dispatch(parent, {}, fixture.linkedA));
+      assert.match(error.message, /git/i);
+      assert.match(error.message, /failed/i);
+      assert.equal(parent.calls.length, 0);
+    } finally {
+      process.env.PATH = originalPath;
+    }
     const result = await dispatch(parent, {}, fixture.linkedA);
     assert.deepEqual(result.details.gate.checks, ["test"]);
+    assert.equal(result.details.gate.verdict, "passed");
   } finally {
+    process.env.PATH = originalPath;
     home.restore();
   }
 });
@@ -501,7 +537,7 @@ test("gateTimeoutMinutes resolves with warning fallback while help and READMEs d
 
   const home = isolateHome(undefined);
   try {
-    const parent = makeParent(undefined, { calls: [], failGit: false });
+    const parent = makeParent(undefined, {});
     assert.equal("checks" in parent.facade.parameters.properties, false);
     assert.equal("gate" in parent.facade.parameters.properties, false);
     const help = await parent.facade.execute(
