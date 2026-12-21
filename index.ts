@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import subagents from "@tintinweb/pi-subagents/src/index.ts";
 import { Text } from "@earendil-works/pi-tui";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -142,13 +143,26 @@ const FACADE_PARAMETERS = Type.Object({
   input: Type.Optional(Type.String({ description: "JSON object string for advanced parameters." })),
 });
 
-function capturePi(pi: ExtensionAPI, tools: Map<string, CapturedTool>): ExtensionAPI {
+function capturePi(
+  pi: ExtensionAPI,
+  tools: Map<string, CapturedTool>,
+  hooks?: {
+    sendMessage?: (message: any, options?: any) => void;
+    on?: (event: string, handler: (...args: any[]) => any) => unknown;
+  },
+): ExtensionAPI {
   return new Proxy(pi, {
     get(target, property, receiver) {
       if (property === "registerTool") {
         return (tool: CapturedTool) => {
           tools.set(tool.name, tool);
         };
+      }
+      if (property === "sendMessage" && hooks?.sendMessage) {
+        return hooks.sendMessage;
+      }
+      if (property === "on" && hooks?.on) {
+        return hooks.on;
       }
       const value = Reflect.get(target, property, receiver);
       return typeof value === "function" ? value.bind(target) : value;
@@ -616,6 +630,406 @@ export async function resolveRunnerGate(
   return { ...workspace, selected };
 }
 
+export const RUNNER_GATE_ENTRY_TYPE = "pi-strict-subagents:runner-gate";
+const MAX_GATE_OUTPUT_CHARS = 1200;
+
+export interface RunnerGateCheckEvidence {
+  name: string;
+  verdict: "passed" | "failed" | "timeout" | "killed" | "aborted" | "error" | "not-run";
+  exitCode: number | null;
+  signal: string | null;
+  killed: boolean;
+  timedOut: boolean;
+  interrupted: boolean;
+  durationMs: number;
+}
+
+export interface RunnerGateIndexEvidence {
+  baseline: string | null;
+  final: string | null;
+  unchanged: boolean;
+  conclusion: "unchanged" | "changed" | "unavailable" | "unverified";
+}
+
+export interface RunnerGateEvidence {
+  verdict: "passed" | "failed" | "unverified";
+  checks: string[];
+  worktreeRoot: string;
+  startedAt: number;
+  completedAt: number | null;
+  durationMs: number;
+  index: RunnerGateIndexEvidence;
+  results: RunnerGateCheckEvidence[];
+}
+
+interface GateOutcome {
+  evidence: RunnerGateEvidence;
+  diagnostic: string;
+}
+
+type UpstreamGateState = {
+  agentId?: string;
+  placeholder: string;
+  callId: string;
+  selected: SelectedRunnerCheck[];
+  worktreeRoot: string;
+  baseline: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  sessionSignal?: AbortSignal;
+  lease: RunnerWorktreeLease;
+  startedAt: number;
+  requestedName?: string;
+  gateStarted: boolean;
+  gatePromise?: Promise<GateOutcome>;
+  final?: GateOutcome;
+  donePromise: Promise<GateOutcome>;
+  resolveDone: (outcome: GateOutcome) => void;
+};
+
+function createDeferredGateOutcome(): { donePromise: Promise<GateOutcome>; resolveDone: (outcome: GateOutcome) => void } {
+  let resolveDone!: (outcome: GateOutcome) => void;
+  const donePromise = new Promise<GateOutcome>((resolve) => { resolveDone = resolve; });
+  return { donePromise, resolveDone };
+}
+
+function pendingGateEvidence(
+  selected: SelectedRunnerCheck[],
+  worktreeRoot: string,
+  baseline: string,
+  startedAt: number,
+): RunnerGateEvidence {
+  return {
+    verdict: "unverified",
+    checks: selected.map((entry) => entry.name),
+    worktreeRoot,
+    startedAt,
+    completedAt: null,
+    durationMs: 0,
+    index: { baseline, final: null, unchanged: false, conclusion: "unverified" },
+    results: selected.map((entry) => ({
+      name: entry.name,
+      verdict: "not-run",
+      exitCode: null,
+      signal: null,
+      killed: false,
+      timedOut: false,
+      interrupted: false,
+      durationMs: 0,
+    })),
+  };
+}
+
+function boundGateText(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_GATE_OUTPUT_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_GATE_OUTPUT_CHARS)}…`;
+}
+
+function gateShellInvocation(command: string): { command: string; args: string[] } {
+  if (process.platform === "win32") {
+    return { command: "cmd.exe", args: ["/d", "/s", "/c", command] };
+  }
+  return { command: "/bin/sh", args: ["-c", `${command}\nstatus=$?\nexit $status`] };
+}
+
+async function readGitTreeHash(
+  pi: ExtensionAPI,
+  cwd: string,
+  signal: AbortSignal | undefined,
+  context: string,
+): Promise<string> {
+  const exec = (pi as unknown as { exec?: unknown }).exec;
+  const localWriteTree = () => {
+    try {
+      const stdout = execFileSync("git", ["write-tree"], {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (!stdout) throw new Error("empty output");
+      return stdout;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`${context}: git write-tree failed in ${cwd}: ${detail}`);
+    }
+  };
+  if (typeof exec !== "function") return localWriteTree();
+  const result = await (exec as (command: string, args: string[], options: Record<string, unknown>) => Promise<unknown>)
+    .call(pi, "git", ["write-tree"], { cwd, signal });
+  if (result === undefined) return localWriteTree();
+  if (!result || typeof result !== "object") {
+    throw new Error(`${context}: git write-tree failed in ${cwd}: invalid exec result`);
+  }
+  const value = result as { stdout?: unknown; stderr?: unknown; code?: unknown; killed?: unknown };
+  if (typeof value.code !== "number") {
+    throw new Error(`${context}: git write-tree failed in ${cwd}: invalid exec result`);
+  }
+  if (value.killed || value.code !== 0) {
+    const detail = String(value.stderr ?? "").trim() || `exit ${value.code}`;
+    throw new Error(`${context}: git write-tree failed in ${cwd}: ${detail}`);
+  }
+  const hash = String(value.stdout ?? "").trim();
+  if (!hash) throw new Error(`${context}: git write-tree failed in ${cwd}: empty output`);
+  return hash;
+}
+
+function gateSummary(evidence: RunnerGateEvidence, diagnostic = ""): string {
+  const indexText = evidence.index.conclusion === "unchanged"
+    ? "staged index unchanged"
+    : evidence.index.conclusion === "changed"
+      ? "staged index changed"
+      : evidence.index.conclusion === "unavailable"
+        ? "staged index unverifiable"
+        : "staged index unverified";
+  const checkText = evidence.checks.length === 0
+    ? "no named checks selected"
+    : evidence.checks.join(", ");
+  const lines = [`Runner gate: ${evidence.verdict} (${checkText}; ${indexText}).`];
+  for (const result of evidence.results) {
+    const flags = [
+      result.exitCode === null ? "no exit code" : `exit ${result.exitCode}`,
+      result.killed ? "killed" : "",
+      result.timedOut ? "timed out" : "",
+      result.interrupted ? "interrupted" : "",
+    ].filter(Boolean).join(", ");
+    lines.push(`- ${result.name}: ${result.verdict}${flags ? ` (${flags})` : ""}`);
+  }
+  const bounded = boundGateText(diagnostic);
+  if (bounded && evidence.verdict === "failed") lines.push(bounded);
+  return lines.join("\n");
+}
+
+function gateFailureMessage(evidence: RunnerGateEvidence): string {
+  const failures = evidence.results
+    .filter((result) => result.verdict !== "passed" && result.verdict !== "not-run")
+    .map((result) => `${result.name} ${result.verdict}`);
+  if (evidence.index.conclusion === "changed") failures.push("staged index changed");
+  if (evidence.index.conclusion === "unavailable") failures.push("staged index unverifiable");
+  return failures.length > 0 ? `runner gate failed: ${failures.join(", ")}` : "runner gate failed";
+}
+
+function appendTextContent(content: unknown, text: string, role?: string): Array<{ type: string; text: string }> {
+  const blocks: any[] = Array.isArray(content)
+    ? content.map((entry) => ({ ...(entry as Record<string, unknown>) }))
+    : content === undefined || content === null
+      ? []
+      : [{ type: "text", text: String(content) }];
+  if (blocks.length > 0 && blocks[blocks.length - 1]?.type === "text") {
+    blocks[blocks.length - 1] = {
+      ...blocks[blocks.length - 1],
+      text: `${blocks[blocks.length - 1].text}\n\n${text}`,
+    };
+  } else {
+    blocks.push({ type: "text", text });
+  }
+  void role;
+  return blocks;
+}
+
+function childResultFailed(rawResult: any): boolean {
+  if (!rawResult) return true;
+  if (rawResult.isError === true) return true;
+  const status = rawResult.details?.status;
+  return typeof status === "string" && ["error", "aborted", "stopped", "failed", "timeout", "killed"].includes(status.toLowerCase());
+}
+
+function applyGateOutcome(rawResult: any, outcome: GateOutcome): any {
+  const evidence = outcome.evidence;
+  const gateFailed = evidence.verdict === "failed";
+  const childFailed = childResultFailed(rawResult);
+  const details: Record<string, any> = { ...(rawResult?.details ?? {}), gate: evidence };
+  if (gateFailed) {
+    details.status = "error";
+    if (!details.error) details.error = gateFailureMessage(evidence);
+  } else if (childFailed && details.status === undefined) {
+    details.status = "error";
+  }
+  const result: Record<string, any> = {
+    ...(rawResult ?? {}),
+    content: appendTextContent(rawResult?.content, gateSummary(evidence, outcome.diagnostic)),
+    details,
+  };
+  if (gateFailed || childFailed) result.isError = true;
+  else if (rawResult?.isError !== undefined) result.isError = rawResult.isError;
+  return result;
+}
+
+async function evaluateRunnerGate(
+  pi: ExtensionAPI,
+  options: {
+    selected: SelectedRunnerCheck[];
+    worktreeRoot: string;
+    baseline: string;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    sessionSignal?: AbortSignal;
+    shutdownSignal?: AbortSignal;
+  },
+): Promise<GateOutcome> {
+  const startedAt = Date.now();
+  const gateController = new AbortController();
+  let interruptedByParent = false;
+  const sources = [options.signal, options.sessionSignal, options.shutdownSignal].filter(Boolean) as AbortSignal[];
+  const abortFromParent = () => {
+    interruptedByParent = true;
+    gateController.abort();
+  };
+  for (const source of sources) {
+    if (source.aborted) abortFromParent();
+    else source.addEventListener("abort", abortFromParent, { once: true });
+  }
+  const cleanupSources = () => {
+    for (const source of sources) source.removeEventListener("abort", abortFromParent);
+  };
+
+  const index: RunnerGateIndexEvidence = {
+    baseline: options.baseline,
+    final: null,
+    unchanged: false,
+    conclusion: "unverified",
+  };
+  const compareIndex = async () => {
+    if (index.conclusion === "changed" || index.conclusion === "unavailable") return;
+    try {
+      const hash = await readGitTreeHash(pi, options.worktreeRoot, gateController.signal, "runner gate index");
+      index.final = hash;
+      index.unchanged = hash === options.baseline;
+      index.conclusion = hash === options.baseline ? "unchanged" : "changed";
+    } catch {
+      index.unchanged = false;
+      index.conclusion = "unavailable";
+    }
+  };
+
+  const results: RunnerGateCheckEvidence[] = [];
+  let diagnostic = "";
+  const appendDiagnostic = (entry: string) => {
+    if (!entry) return;
+    const next = diagnostic ? `${diagnostic}\n${entry}` : entry;
+    diagnostic = next.length > MAX_GATE_OUTPUT_CHARS
+      ? next.slice(0, MAX_GATE_OUTPUT_CHARS)
+      : next;
+  };
+
+  await compareIndex();
+  let stopRemaining = interruptedByParent;
+  try {
+    for (const check of options.selected) {
+      if (stopRemaining || interruptedByParent) {
+        results.push({
+          name: check.name,
+          verdict: "aborted",
+          exitCode: null,
+          signal: null,
+          killed: false,
+          timedOut: false,
+          interrupted: true,
+          durationMs: 0,
+        });
+        continue;
+      }
+      const exec = (pi as unknown as { exec?: unknown }).exec;
+      const checkStarted = Date.now();
+      const checkController = new AbortController();
+      const abortCheckFromGate = () => checkController.abort();
+      if (gateController.signal.aborted) checkController.abort();
+      else gateController.signal.addEventListener("abort", abortCheckFromGate, { once: true });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        checkController.abort();
+      }, options.timeoutMs);
+      let resultRecord: RunnerGateCheckEvidence;
+      try {
+        if (typeof exec !== "function") throw new Error("host exec is unavailable");
+        const invocation = gateShellInvocation(check.command);
+        const raw = await (exec as (command: string, args: string[], opts: Record<string, unknown>) => Promise<any>)
+          .call(pi, invocation.command, invocation.args, {
+            cwd: options.worktreeRoot,
+            signal: checkController.signal,
+            timeout: options.timeoutMs,
+          });
+        const killed = Boolean(raw?.killed);
+        const exitCode = typeof raw?.code === "number" ? raw.code : null;
+        const signalName = typeof raw?.signal === "string" ? raw.signal : null;
+        const interrupted = !timedOut && (interruptedByParent || gateController.signal.aborted);
+        let verdict: RunnerGateCheckEvidence["verdict"];
+        if (timedOut) verdict = "timeout";
+        else if (interrupted) verdict = "aborted";
+        else if (killed) verdict = "killed";
+        else if (exitCode === 0) verdict = "passed";
+        else if (exitCode === null) verdict = "error";
+        else verdict = "failed";
+        resultRecord = {
+          name: check.name,
+          verdict,
+          exitCode,
+          signal: signalName,
+          killed,
+          timedOut,
+          interrupted,
+          durationMs: Date.now() - checkStarted,
+        };
+        const boundStream = (value: unknown) => {
+          const text = String(value ?? "").trim();
+          return text.length > 600 ? `${text.slice(0, 600)}…` : text;
+        };
+        const output = [boundStream(raw?.stdout), boundStream(raw?.stderr)]
+          .filter(Boolean)
+          .join("\n");
+        if (output) appendDiagnostic(`${check.name}: ${output}`);
+        if (verdict === "timeout") appendDiagnostic(`${check.name}: timed out`);
+        if (interrupted) appendDiagnostic(`${check.name}: interrupted`);
+      } catch (error) {
+        const interrupted = !timedOut && (interruptedByParent || gateController.signal.aborted);
+        const message = error instanceof Error ? error.message : String(error);
+        resultRecord = {
+          name: check.name,
+          verdict: timedOut ? "timeout" : interrupted ? "aborted" : "error",
+          exitCode: null,
+          signal: null,
+          killed: false,
+          timedOut,
+          interrupted,
+          durationMs: Date.now() - checkStarted,
+        };
+        appendDiagnostic(`${check.name}: ${message}`);
+      } finally {
+        clearTimeout(timer);
+        gateController.signal.removeEventListener("abort", abortCheckFromGate);
+      }
+      results.push(resultRecord);
+      if (resultRecord.timedOut || resultRecord.interrupted) stopRemaining = true;
+      await compareIndex();
+    }
+  } finally {
+    cleanupSources();
+  }
+
+  const indexFailed = index.conclusion === "changed" || index.conclusion === "unavailable";
+  const checksFailed = results.some((entry) => entry.verdict !== "passed");
+  const verdict: RunnerGateEvidence["verdict"] = indexFailed || checksFailed
+    ? "failed"
+    : options.selected.length === 0
+      ? "unverified"
+      : "passed";
+  const completedAt = Date.now();
+  return {
+    evidence: {
+      verdict,
+      checks: options.selected.map((entry) => entry.name),
+      worktreeRoot: options.worktreeRoot,
+      startedAt,
+      completedAt,
+      durationMs: completedAt - startedAt,
+      index,
+      results,
+    },
+    diagnostic,
+  };
+}
+
 function configFilePath(): string {
   return join(homedir(), ".pi", "agent", "pi-subagents-lean.json");
 }
@@ -650,7 +1064,7 @@ export function createSubagentsFacade(
   const maxActiveReviewers = clampCap(resolvedConfig.maxActiveReviewers, 1);
   const contactTimeoutMs = resolveContactTimeoutMinutes(resolvedConfig) * 60_000;
   const maxSubagentSpawnsPerRun = resolveMaxSubagentSpawnsPerRun(resolvedConfig);
-  resolveGateTimeoutMinutes(resolvedConfig);
+  const gateTimeoutMinutes = resolveGateTimeoutMinutes(resolvedConfig);
   const researcherTools = resolvedConfig.researcherTools === undefined
     ? undefined
     : validateResearcherTools(resolvedConfig.researcherTools);
@@ -661,7 +1075,24 @@ export function createSubagentsFacade(
   }
   return (pi: ExtensionAPI): void => {
     const tools = new Map<string, CapturedTool>();
-    upstream(capturePi(pi, tools));
+    let upstreamSendMessage: ((message: any, options?: any) => void) | undefined;
+    let upstreamBeforeSettle: ((event: any, ctx: any, handler: (e: any, c: any) => any) => any) | undefined;
+    const upstreamPi = capturePi(pi, tools, {
+      sendMessage(message, options) {
+        if (upstreamSendMessage) return upstreamSendMessage(message, options);
+        (pi as any).sendMessage?.(message, options);
+      },
+      on(event, handler) {
+        if (event === "agent_before_settle") {
+          return (pi as any).on(event, async (e: any, c: any) => {
+            if (upstreamBeforeSettle) return upstreamBeforeSettle(e, c, handler);
+            return handler(e, c);
+          });
+        }
+        return (pi as any).on(event, handler);
+      },
+    });
+    upstream(upstreamPi);
     // Child sessions re-run the extension with upstream active in child context:
     // upstream intentionally registers nothing there, so only the child tool is added.
     if (tools.size === 0) {
@@ -680,6 +1111,223 @@ export function createSubagentsFacade(
       if (!lease) return;
       runnerLeases.delete(key);
       lease.release();
+    };
+    let sessionAbort = new AbortController();
+    const runnerRuns = new Map<string, UpstreamGateState>();
+    const terminalEvents = new Map<string, unknown>();
+    const heldNotifications: Array<{ message: any; options: any; delivered: boolean }> = [];
+    const consumedNotificationIds = new Set<string>();
+    const persistRunnerGate = (agentId: string, callId: string, outcome: GateOutcome) => {
+      try {
+        if (typeof (pi as any).appendEntry === "function") {
+          (pi as any).appendEntry(RUNNER_GATE_ENTRY_TYPE, {
+            agentId,
+            callId,
+            ...outcome.evidence,
+          });
+        }
+      } catch { /* stale session */ }
+    };
+    const ensureRunnerGate = (state: UpstreamGateState): Promise<GateOutcome> => {
+      if (state.gatePromise) return state.gatePromise;
+      state.gateStarted = true;
+      state.gatePromise = (async () => {
+        let outcome: GateOutcome;
+        try {
+          outcome = await evaluateRunnerGate(pi, {
+            selected: state.selected,
+            worktreeRoot: state.worktreeRoot,
+            baseline: state.baseline,
+            timeoutMs: state.timeoutMs,
+            signal: state.signal,
+            sessionSignal: state.sessionSignal,
+            shutdownSignal: sessionAbort.signal,
+          });
+        } catch (error) {
+          const now = Date.now();
+          outcome = {
+            evidence: {
+              verdict: "failed",
+              checks: state.selected.map((entry) => entry.name),
+              worktreeRoot: state.worktreeRoot,
+              startedAt: now,
+              completedAt: now,
+              durationMs: 0,
+              index: { baseline: state.baseline, final: null, unchanged: false, conclusion: "unavailable" },
+              results: state.selected.map((entry) => ({
+                name: entry.name,
+                verdict: "error",
+                exitCode: null,
+                signal: null,
+                killed: false,
+                timedOut: false,
+                interrupted: false,
+                durationMs: 0,
+              })),
+            },
+            diagnostic: error instanceof Error ? error.message : String(error),
+          };
+        }
+        state.final = outcome;
+        state.lease.release();
+        runnerLeases.delete(state.placeholder);
+        if (state.agentId) {
+          runnerLeases.delete(state.agentId);
+          persistRunnerGate(state.agentId, state.callId, outcome);
+        }
+        state.resolveDone(outcome);
+        return outcome;
+      })();
+      return state.gatePromise;
+    };
+    const waitForRunnerGates = async () => {
+      while (true) {
+        const pending = [...runnerRuns.values()].filter((state) => !state.final);
+        if (pending.length === 0) return;
+        await Promise.all(pending.map((state) => state.donePromise));
+      }
+    };
+    const notificationIds = (details: any): string[] => {
+      if (!details || typeof details !== "object") return [];
+      const ids: string[] = [];
+      const push = (entry: any) => {
+        if (entry && typeof entry.id === "string" && !ids.includes(entry.id)) ids.push(entry.id);
+      };
+      push(details);
+      if (Array.isArray(details.others)) for (const entry of details.others) push(entry);
+      return ids;
+    };
+    const suppressRunnerNotification = (agentId: string | undefined) => {
+      if (agentId) consumedNotificationIds.add(agentId);
+    };
+    const findRunnerStateByRef = (ref: string, context: unknown): UpstreamGateState | undefined => {
+      const direct = runnerRuns.get(ref);
+      if (direct) return direct;
+      const wanted = ref.toLowerCase();
+      for (const state of runnerRuns.values()) {
+        if (state.requestedName && state.requestedName.toLowerCase() === wanted) return state;
+      }
+      try {
+        const entries = (context as any)?.sessionManager?.getBranch?.() ?? [];
+        for (let index = entries.length - 1; index >= 0; index -= 1) {
+          const entry = entries[index];
+          if (entry?.type !== "custom" || entry.customType !== "subagents:record" || !entry.data) continue;
+          const data = entry.data;
+          if (data.id === ref) return runnerRuns.get(data.id);
+          const handle = typeof data.handle === "string" ? data.handle.toLowerCase() : undefined;
+          const alias = typeof data.alias === "string" ? data.alias.toLowerCase() : undefined;
+          if (handle === wanted || alias === wanted) {
+            const found = runnerRuns.get(data.id);
+            if (found) return found;
+          }
+        }
+      } catch { /* no active branch */ }
+      return undefined;
+    };
+    const filterNotificationDetails = (details: any): any => {
+      if (!details || typeof details !== "object") return details;
+      const all = [details, ...(Array.isArray(details.others) ? details.others : [])];
+      const kept = all.filter((entry) => !(entry && typeof entry.id === "string" && consumedNotificationIds.has(entry.id)));
+      if (kept.length === all.length) return details;
+      if (kept.length === 0) return undefined;
+      const [first, ...rest] = kept;
+      const next = { ...first };
+      if (rest.length > 0) next.others = rest;
+      else delete next.others;
+      return next;
+    };
+    const decorateNotificationPayload = (content: any, details: any): { content: any; details: any } => {
+      if (!details || typeof details !== "object") return { content, details };
+      const all = [details, ...(Array.isArray(details.others) ? details.others : [])];
+      const outcomes = new Map<string, GateOutcome>();
+      for (const entry of all) {
+        if (!entry || typeof entry.id !== "string") continue;
+        const state = runnerRuns.get(entry.id);
+        if (state?.final) outcomes.set(entry.id, state.final);
+      }
+      if (outcomes.size === 0) return { content, details };
+      const decorateOne = (entry: any) => {
+        const outcome = entry && typeof entry.id === "string" ? outcomes.get(entry.id) : undefined;
+        if (!outcome) return entry;
+        const next = { ...entry, gate: outcome.evidence };
+        if (outcome.evidence.verdict === "failed") {
+          next.status = "error";
+          if (!next.error) next.error = gateFailureMessage(outcome.evidence);
+        }
+        return next;
+      };
+      const nextDetails: any = decorateOne(details);
+      if (Array.isArray(details.others)) {
+        const others = details.others.map(decorateOne);
+        if (others.length > 0) nextDetails.others = others;
+        else delete nextDetails.others;
+      }
+      let nextContent = content;
+      if (typeof content === "string") {
+        const gateLines: string[] = [];
+        for (const entry of all) {
+          if (!entry || typeof entry.id !== "string") continue;
+          const outcome = outcomes.get(entry.id);
+          if (!outcome) continue;
+          gateLines.push(`Runner gate ${entry.id}: ${gateSummary(outcome.evidence, outcome.diagnostic)}`);
+        }
+        if (gateLines.length > 0) nextContent = `${content}\n\n${gateLines.join("\n\n")}`;
+      }
+      return { content: nextContent, details: nextDetails };
+    };
+    const deliverNotification = (entry: { message: any; options: any; delivered: boolean }) => {
+      if (entry.delivered) return;
+      entry.delivered = true;
+      const index = heldNotifications.indexOf(entry);
+      if (index >= 0) heldNotifications.splice(index, 1);
+      const filtered = filterNotificationDetails(entry.message?.details);
+      if (!filtered) return;
+      const decorated = decorateNotificationPayload(entry.message?.content, filtered);
+      (pi as any).sendMessage?.(
+        { ...entry.message, content: decorated.content, details: decorated.details },
+        entry.options,
+      );
+    };
+    upstreamSendMessage = (message: any, options?: any) => {
+      if (message?.customType !== "subagent-notification" || !message?.details) {
+        (pi as any).sendMessage?.(message, options);
+        return;
+      }
+      const ids = notificationIds(message.details);
+      const states = ids
+        .map((id) => runnerRuns.get(id))
+        .filter((state): state is UpstreamGateState => Boolean(state));
+      for (const state of states) {
+        if (!state.final && !state.gateStarted) void ensureRunnerGate(state);
+      }
+      const pending = states.filter((state) => !state.final);
+      const entry = { message, options, delivered: false };
+      if (pending.length === 0) {
+        deliverNotification(entry);
+        return;
+      }
+      heldNotifications.push(entry);
+      Promise.all(pending.map((state) => state.donePromise)).then(() => deliverNotification(entry));
+    };
+    upstreamBeforeSettle = async (event: any, ctx: any, handler: (e: any, c: any) => any) => {
+      await waitForRunnerGates();
+      let result = await handler(event, ctx);
+      await waitForRunnerGates();
+      if (result && Array.isArray(result.entries)) {
+        const entries: any[] = [];
+        for (const entry of result.entries) {
+          if (entry?.type === "custom_message" && entry.customType === "subagent-notification") {
+            const filtered = filterNotificationDetails(entry.details);
+            if (!filtered) continue;
+            const decorated = decorateNotificationPayload(entry.content, filtered);
+            entries.push({ ...entry, content: decorated.content, details: decorated.details });
+          } else {
+            entries.push(entry);
+          }
+        }
+        result = { ...result, entries };
+      }
+      return result;
     };
     let spawnCount = 0;
     const removeAgentListeners: Array<() => void> = [];
@@ -823,7 +1471,8 @@ export function createSubagentsFacade(
       if (typeof text !== "string" || !text.includes("<task-id>")) return;
       for (const m of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) {
         active.delete(m[1]);
-        releaseRunnerLease(m[1]);
+        const state = runnerRuns.get(m[1]);
+        if (!state || state.final) releaseRunnerLease(m[1]);
       }
     };
     // Notifications are pi.sendMessage custom messages (steer while busy,
@@ -834,7 +1483,43 @@ export function createSubagentsFacade(
       releaseNotified("prompt" in e ? e.prompt : e.message.content);
     });
     pi.on("session_shutdown", () => {
+      sessionAbort.abort();
+      sessionAbort = new AbortController();
       for (const agentId of [...pendingContacts.keys()]) settleBlocked(agentId, "shutdown");
+      for (const state of runnerRuns.values()) {
+        if (!state.final && !state.gateStarted) {
+          const now = Date.now();
+          const outcome: GateOutcome = {
+            evidence: {
+              verdict: "failed",
+              checks: state.selected.map((entry) => entry.name),
+              worktreeRoot: state.worktreeRoot,
+              startedAt: state.startedAt,
+              completedAt: now,
+              durationMs: now - state.startedAt,
+              index: { baseline: state.baseline, final: null, unchanged: false, conclusion: "unavailable" },
+              results: state.selected.map((entry) => ({
+                name: entry.name,
+                verdict: "aborted",
+                exitCode: null,
+                signal: null,
+                killed: false,
+                timedOut: false,
+                interrupted: true,
+                durationMs: 0,
+              })),
+            },
+            diagnostic: "session shutdown",
+          };
+          state.final = outcome;
+          state.lease.release();
+          state.resolveDone(outcome);
+        }
+      }
+      heldNotifications.length = 0;
+      consumedNotificationIds.clear();
+      runnerRuns.clear();
+      terminalEvents.clear();
       worktreeReservations.releaseAll();
       runnerLeases.clear();
       active.clear();
@@ -851,7 +1536,17 @@ export function createSubagentsFacade(
       const status = (info as { status?: unknown })?.status;
       if (pendingContacts.has(id)) settleBlocked(id, typeof status === "string" ? status : "stopped");
       active.delete(id);
-      releaseRunnerLease(id);
+      const state = runnerRuns.get(id);
+      if (state) {
+        if (!state.final) void ensureRunnerGate(state);
+      } else {
+        terminalEvents.set(id, info);
+        if (terminalEvents.size > 64) {
+          const oldest = terminalEvents.keys().next().value;
+          if (oldest) terminalEvents.delete(oldest);
+        }
+        releaseRunnerLease(id);
+      }
     };
     const events = (pi as any).events;
     if (events && typeof events.on === "function") {
@@ -937,7 +1632,7 @@ export function createSubagentsFacade(
           }, null, 2)}`;
           const contactHelp = `contact_supervisor -> child tool\n\n${CONTACT_SUPERVISOR_DESCRIPTION}\n\nParameters:\n${JSON.stringify(CONTACT_SUPERVISOR_PARAMETERS, null, 2)}`;
           const runGateHelp = requested === "run"
-            ? "\n\nRunner advanced input (names only): {\"checks\":[\"name\"]} adds distinct named checks after the mandatory defaults from runnerGates in ~/.pi/agent/pi-subagents-lean.json. Raw commands, legacy gate, unknown names, invalid policy, and non-runner checks are rejected before dispatch; no policy or no selected checks means unverified."
+            ? "\n\nRunner advanced input (names only): {\"checks\":[\"name\"]} adds distinct named checks after the mandatory defaults from runnerGates in ~/.pi/agent/pi-subagents-lean.json. Raw commands, legacy gate, unknown names, invalid policy, and non-runner checks are rejected before dispatch; no policy or no selected checks means unverified. Each check runs once in the linked worktree through the platform shell, the staged index is compared before and after the child and each check, and failures set isError with details.gate; background notices and result lookups wait for that one verdict and never rerun checks."
             : "";
           const text = helpTool
             ? `${requested} -> ${helpToolName}\n\n${helpTool.description ?? ""}\n\nParameters:\n${JSON.stringify(helpTool.parameters, null, 2)}${runGateHelp}`
@@ -1038,12 +1733,32 @@ export function createSubagentsFacade(
           throw new Error(`subagent ${params.op} parameters are invalid: ${summary}`);
         }
         if (params.op !== "run") {
-          const result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
-          if (params.op === "result" && routedParams.agent_id &&
-              result?.details?.status !== "running" &&
-              result?.details?.status !== "background") {
-            active.delete(routedParams.agent_id);
-            releaseRunnerLease(routedParams.agent_id);
+          let result = await target.execute(callId, routedParams, signal, onUpdate, ctx);
+          if (params.op === "result" && routedParams.agent_id) {
+            const requested = String(routedParams.agent_id);
+            const status = result?.details?.status;
+            const terminal = status !== "running" && status !== "background" && status !== "queued";
+            const resolvedId = typeof result?.details?.agentId === "string" ? result.details.agentId : undefined;
+            let state = findRunnerStateByRef(requested, ctx);
+            if (!state && resolvedId) state = runnerRuns.get(resolvedId) ?? findRunnerStateByRef(resolvedId, ctx);
+            if (state) {
+              const key = state.agentId ?? resolvedId ?? requested;
+              if (terminal) {
+                suppressRunnerNotification(key);
+                if (!state.final && !state.gateStarted) void ensureRunnerGate(state);
+                const outcome = state.final ?? await state.donePromise;
+                result = applyGateOutcome(result, outcome);
+                active.delete(key);
+              } else {
+                const pending = pendingGateEvidence(state.selected, state.worktreeRoot, state.baseline, state.startedAt);
+                result = result && typeof result === "object"
+                  ? { ...result, details: { ...(result.details ?? {}), gate: pending } }
+                  : result;
+              }
+            } else if (terminal) {
+              active.delete(requested);
+              releaseRunnerLease(requested);
+            }
           }
           return result;
         }
@@ -1055,6 +1770,9 @@ export function createSubagentsFacade(
               requestedChecks,
               signal,
             })
+          : undefined;
+        const baselineIndex = runnerAdmission
+          ? await readGitTreeHash(pi, runnerAdmission.worktreeRoot, signal, "runner gate baseline unavailable")
           : undefined;
         if (spawnCount >= maxSubagentSpawnsPerRun) {
           throw new Error(
@@ -1070,13 +1788,7 @@ export function createSubagentsFacade(
             `runner worktree ${runnerAdmission.worktreeRoot} is busy; wait for the active runner to reach a terminal state.`,
           );
         }
-        const gateDetails = runnerAdmission
-          ? {
-              verdict: "unverified" as const,
-              checks: runnerAdmission.selected.map((entry) => entry.name),
-              worktreeRoot: runnerAdmission.worktreeRoot,
-            }
-          : undefined;
+        const dispatchStartedAt = Date.now();
         spawnCount += 1;
         // Reserve the slot before dispatch so parallel calls in one message
         // cannot race past the cap; swap the placeholder for the real agent
@@ -1088,22 +1800,65 @@ export function createSubagentsFacade(
         try {
           const rawResult = await target.execute(callId, routedParams, signal, onUpdate, ctx);
           active.delete(placeholder);
-          const result = gateDetails && rawResult
-            ? { ...rawResult, details: { ...(rawResult.details ?? {}), gate: gateDetails } }
-            : rawResult;
-          const agentId = rawResult?.details?.agentId;
-          if (typeof agentId === "string" && agentId) knownAgents.add(agentId);
-          if (routedParams.run_in_background && agentId) {
-            active.set(agentId, routedParams.subagent_type);
-            const lease = runnerLeases.get(placeholder);
-            if (lease) {
-              runnerLeases.delete(placeholder);
-              runnerLeases.set(agentId, lease);
+          const agentId = typeof rawResult?.details?.agentId === "string" ? rawResult.details.agentId : undefined;
+          if (agentId) knownAgents.add(agentId);
+          if (!runnerAdmission || !runnerLease || !baselineIndex) {
+            if (routedParams.run_in_background && agentId) {
+              active.set(agentId, routedParams.subagent_type);
+              const lease = runnerLeases.get(placeholder);
+              if (lease) {
+                runnerLeases.delete(placeholder);
+                runnerLeases.set(agentId, lease);
+              }
+            } else {
+              releaseRunnerLease(placeholder);
             }
-          } else {
-            releaseRunnerLease(placeholder);
+            return rawResult;
           }
-          return result;
+          const deferred = createDeferredGateOutcome();
+          const state: UpstreamGateState = {
+            agentId,
+            placeholder,
+            callId,
+            selected: runnerAdmission.selected,
+            worktreeRoot: runnerAdmission.worktreeRoot,
+            baseline: baselineIndex,
+            timeoutMs: gateTimeoutMinutes * 60_000,
+            signal,
+            sessionSignal: ctx?.signal,
+            lease: runnerLease,
+            startedAt: dispatchStartedAt,
+            requestedName: typeof routedParams.name === "string" ? routedParams.name : undefined,
+            gateStarted: false,
+            ...deferred,
+          };
+          const rawStatus = rawResult?.details?.status;
+          const heldBackground = rawStatus === "background" || rawStatus === "running" || rawStatus === "queued"
+            || (routedParams.run_in_background === true &&
+              rawStatus !== "completed" && rawStatus !== "error" &&
+              rawStatus !== "aborted" && rawStatus !== "stopped" && rawStatus !== "steered");
+          if (heldBackground && agentId) {
+            active.set(agentId, routedParams.subagent_type);
+            runnerLeases.delete(placeholder);
+            runnerLeases.set(agentId, runnerLease);
+            runnerRuns.set(agentId, state);
+            if (terminalEvents.has(agentId)) {
+              terminalEvents.delete(agentId);
+              void ensureRunnerGate(state);
+            }
+            const pending = pendingGateEvidence(runnerAdmission.selected, runnerAdmission.worktreeRoot, baselineIndex, dispatchStartedAt);
+            return rawResult && typeof rawResult === "object"
+              ? { ...rawResult, details: { ...(rawResult.details ?? {}), gate: pending } }
+              : rawResult;
+          }
+          runnerLeases.delete(placeholder);
+          if (agentId) {
+            runnerLeases.set(agentId, runnerLease);
+            runnerRuns.set(agentId, state);
+          }
+          void ensureRunnerGate(state);
+          const outcome = await state.donePromise;
+          return applyGateOutcome(rawResult, outcome);
         } catch (error) {
           active.delete(placeholder);
           releaseRunnerLease(placeholder);

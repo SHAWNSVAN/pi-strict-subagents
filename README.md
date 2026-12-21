@@ -109,8 +109,6 @@ Optional user configuration is read from `~/.pi/agent/pi-subagents-lean.json`. M
 | `contactTimeoutMinutes` | `20` | Wait limit for a pending `contact_supervisor` question. Must be a positive finite number; non-positive or malformed values warn and fall back to `20`. |
 | `researcherTools` | built-in allowlist | Array of valid `ext:<extension>[/<tool>]` or `mcp__<tool>` selectors that replaces the researcher's web tool allowlist. Invalid values fail visibly. |
 
-| `runnerGates` | 无 | 仓库级 runner gate 策略，以 Git canonical 绝对 common directory 为键。每项包含强制的 `defaults`（检查名）与 `checks`（名称到 shell 命令）。runner 高级输入 `{"checks":["name"]}` 只能在 defaults 之后追加去重后的已配置名称；原始命令、旧版 `gate`、未知名称、非法策略以及非 runner 的 `checks` 都在派发前拒绝。没有匹配策略或没有选中检查时明确为 unverified。 |
-
 The default `researcherTools` allowlist is:
 
 ```text
@@ -126,6 +124,8 @@ Example runner policy (key is the canonical Git common directory; sibling linked
 ```json
 {"runnerGates":{"/project/.git":{"defaults":["test"],"checks":{"test":"npm test","lint":"npm run lint"}}}}
 ```
+
+Each selected check runs once through the platform shell in the linked worktree. The host captures `git write-tree` before dispatch and compares the staged index after the child and after each check; nonzero exit, signal, timeout, abort, or an index change fails. Results carry `details.gate` with check names, verdict, timing, exit/kill state, and index conclusion; failure sets `isError` and error status, retains the child result, and bounds visible output without saving raw logs. Background notices and result lookups wait for the same single verdict; a lookup cancels a pending notice and never reruns checks.
 
 When `researcherTools` differs from the default, the facade materializes a generated `researcher.md` in the Pi agent directory (`~/.pi/agent/agents/researcher.md` by default). Removing the override or restoring the default removes that generated file. A user-authored `researcher.md` is never overwritten or removed; conflicting custom configuration fails visibly.
 

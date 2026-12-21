@@ -85,7 +85,7 @@ function makeFakePi(execState = { calls: [], failGit: false }) {
     async exec(command, args, options = {}) {
       execState.calls.push({ command, args: [...args], cwd: options.cwd });
       if (command !== "git") {
-        throw new Error(`unexpected command execution: ${command}`);
+        return { stdout: "", stderr: "", code: 0, killed: false };
       }
       if (execState.failGit) {
         return { stdout: "", stderr: "fatal: git unavailable", code: 128, killed: false };
@@ -233,22 +233,20 @@ test("runner resolves shared defaults from canonical common dir, dedupes additio
   try {
     const parent = makeParent(undefined, execState);
     const first = await dispatch(parent, { input: JSON.stringify({ checks: ["lint", "lint", "test"] }) }, fixture.subdir);
-    assert.deepEqual(first.details.gate, {
-      verdict: "unverified",
-      checks: ["test", "lint"],
-      worktreeRoot: realpathSync(fixture.linkedA),
-    });
+    assert.equal(first.details.gate.verdict, "passed");
+    assert.deepEqual(first.details.gate.checks, ["test", "lint"]);
+    assert.equal(first.details.gate.worktreeRoot, realpathSync(fixture.linkedA));
     assert.equal(parent.calls.length, 1);
     assert.equal(parent.calls[0].params.subagent_type, "runner");
     assert.equal("checks" in parent.calls[0].params, false);
     assert.equal("gate" in parent.calls[0].params, false);
     assert.ok(execState.calls.length > 0);
-    assert.ok(execState.calls.every((entry) => entry.command === "git"));
+    assert.equal(execState.calls[0].command, "git");
     assert.equal(execState.calls[0].cwd, fixture.subdir);
 
     const sibling = await dispatch(parent, { input: JSON.stringify({ checks: ["format"] }) }, fixture.linkedB);
     assert.deepEqual(sibling.details.gate.checks, ["test", "format"]);
-    assert.equal(sibling.details.gate.verdict, "unverified");
+    assert.equal(sibling.details.gate.verdict, "passed");
   } finally {
     home.restore();
   }
@@ -304,7 +302,7 @@ test("runner rejects unknown, raw-command, legacy gate, non-runner, and invalid 
     }
 
     const accepted = await dispatch(parent, {}, fixture.linkedB);
-    assert.equal(accepted.details.gate.verdict, "unverified");
+    assert.equal(accepted.details.gate.verdict, "passed");
     assert.deepEqual(accepted.details.gate.checks, ["test"]);
     assert.equal(parent.calls.length, 1);
 
@@ -379,12 +377,12 @@ test("same-root runner stays busy until a real terminal event, then releases thr
     assert.equal(parent.calls.length, 1);
 
     parent.pi.events.emit("subagents:completed", { id: "agent-1", status: "completed" });
+    await sleep(20);
     const second = await dispatch(parent, { run_in_background: true }, fixture.linkedA);
     assert.equal(second.details.agentId, "agent-2");
 
-    parent.emit("message_start", {
-      message: { role: "custom", content: "<task-id>agent-2</task-id>" },
-    });
+    parent.pi.events.emit("subagents:completed", { id: "agent-2", status: "completed" });
+    await sleep(20);
     const third = await dispatch(parent, { run_in_background: true }, fixture.subdir);
     assert.equal(third.details.agentId, "agent-3");
 
@@ -451,6 +449,7 @@ test("distinct linked roots run concurrently with shared defaults; parallel same
 
       const id = fulfilled[0].value.details.agentId;
       raceParent.pi.events.emit("subagents:completed", { id, status: "completed" });
+      await sleep(20);
       await dispatch(raceParent, { run_in_background: true }, fixture.linkedA);
       const exhausted = await rejection(dispatch(raceParent, { run_in_background: true }, fixture.linkedB));
       assert.match(exhausted.message, /spawn budget exhausted/);

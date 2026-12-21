@@ -125,6 +125,8 @@ runner 策略示例（键为 Git canonical common directory；兄弟链接 workt
 {"runnerGates":{"/project/.git":{"defaults":["test"],"checks":{"test":"npm test","lint":"npm run lint"}}}}
 ```
 
+每个选中的检查都通过平台 shell 在链接 worktree 中运行一次。宿主在派发前记录 `git write-tree` 基线，并在子代理结束后及每个检查后比较暂存区索引；非零退出、信号、超时、中止或索引变化都判失败。结果携带 `details.gate`，包含检查名、结论、计时、退出/终止状态和索引结论；失败会设置 `isError` 与错误状态，保留子代理结果，并仅展示有界输出而不保存原始日志。后台通知与结果查询等待同一个唯一结论；查询会取消待发送通知，且不会重跑检查。
+
 `researcherTools` 与默认允许列表不同时，外壳会在 Pi agent 目录生成 `researcher.md`（默认路径为 `~/.pi/agent/agents/researcher.md`）。移除该配置或恢复默认允许列表时，会删除这个生成文件。用户自行编写的 `researcher.md` 不会被覆盖或删除；冲突的自定义配置会明确报错。
 
 ## 上游与本 fork 的差异
