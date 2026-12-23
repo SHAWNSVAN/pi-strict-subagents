@@ -3,7 +3,7 @@
   "version": "0.1.2",
   "type": "module",
   "description": "Self-contained Pi subagents with four fixed roles (worker, reviewer, researcher, runner), least-privilege tools, and one compact tool. Personal fork of kunkun9527/pi-subagents-lean.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "SHAWNSVAN",
   "repository": {
     "type": "git",
