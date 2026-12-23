@@ -1,6 +1,6 @@
 {
   "name": "@shawn-svan/pi-strict-subagents",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "description": "Self-contained Pi subagents with four fixed roles (worker, reviewer, researcher, runner), least-privilege tools, and one compact tool. Personal fork of kunkun9527/pi-subagents-lean.",
   "license": "SEE LICENSE IN LICENSE",
