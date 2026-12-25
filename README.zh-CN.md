@@ -95,6 +95,8 @@ subagent({ op: "reply", agent_id: "<id>", message: "<answer>" })
 
 `reply` 会直接解除等待中的子代理。未知 agent、没有待答问题、问题已结束都会返回明确错误。前台 worker/runner 调用会立即失败并提示子代理返回 `blocked`，不会创建等待。等待超时、子代理或父代理中止、停止或会话关闭时，子代理返回 `blocked` 并释放并发槽位。
 
+扩展自动生成的续跑与通知消息（`subagent-contact` 唤醒与 `subagent-notification` 完成通知）以 `[AGENT-DISPATCH]` 开头，与人工输入区分。用户原始输入、子代理提问、回复与工具结果不加标记。当同一运行的最终结果/状态已经通过 `op=result` 交付给父级时，完成通知跳过；未交付过的运行仍正常通知一次。
+
 ## 配置
 
 可选的用户配置从 `~/.pi/agent/pi-subagents-lean.json` 读取。JSON 格式错误时会警告并回退默认值。修改文件后需 reload Pi。
@@ -140,6 +142,7 @@ runner 策略示例（键为 Git canonical common directory；兄弟链接 workt
 - 增加角色边界：只读 reviewer、仅限链接 worktree 的 runner、worker/runner 后台联系父代理，以及可配置的 researcher 工具。
 - 强制 trim 后 280 字符的 prompt 上限（无路径规则）、默认前台、后台显式开启、不继承父上下文、worker 仅一次 resume、reviewer 强制前台（默认串行），以及可配置并发上限。
 - 增加直接的 `op=reply` 处理、`contact_supervisor` 超时清理、容错参数推断、JSON `input` 合并，以及明确的 help/schema 报错。
+- 扩展自动生成的续跑/通知消息带 `[AGENT-DISPATCH]` 标记；已通过 `op=result` 交付终态的运行跳过完成通知。
 
 ## 开发
 

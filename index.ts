@@ -121,6 +121,28 @@ type FacadeOperation = "run" | "result" | "steer" | "reply" | "help";
 export const DEFAULT_CONTACT_TIMEOUT_MINUTES = 20;
 export const DEFAULT_MAX_SUBAGENT_SPAWNS_PER_RUN = 64;
 export const DEFAULT_GATE_TIMEOUT_MINUTES = 10;
+export const AGENT_DISPATCH_MARKER = "[AGENT-DISPATCH]";
+
+function markGeneratedText(text: string): string {
+  if (text.startsWith(AGENT_DISPATCH_MARKER)) return text;
+  return text ? `${AGENT_DISPATCH_MARKER}\n${text}` : AGENT_DISPATCH_MARKER;
+}
+
+function markGeneratedMessageContent(content: unknown): unknown {
+  if (typeof content === "string") return markGeneratedText(content);
+  if (!Array.isArray(content)) return content;
+  return content.map((block) => {
+    if (
+      block
+      && typeof block === "object"
+      && (block as any).type === "text"
+      && typeof (block as any).text === "string"
+    ) {
+      return { ...block, text: markGeneratedText((block as any).text) };
+    }
+    return block;
+  });
+}
 export const CONTACT_FOREGROUND_GUIDANCE =
   "contact_supervisor 需要 run_in_background:true；前台请返回 blocked 说明卡点";
 const CONTACT_BRIDGE_KEY = Symbol.for("pi-subagents-lean.contact-supervisor.v1");
@@ -1326,7 +1348,7 @@ export function createSubagentsFacade(
       if (Array.isArray(details.others)) for (const entry of details.others) push(entry);
       return ids;
     };
-    const suppressRunnerNotification = (agentId: string | undefined) => {
+    const suppressNotification = (agentId: string | undefined) => {
       if (agentId) consumedNotificationIds.add(agentId);
     };
     const findRunnerStateByRef = (ref: string, context: unknown): UpstreamGateState | undefined => {
@@ -1360,6 +1382,20 @@ export function createSubagentsFacade(
       } catch {
         return [];
       }
+    };
+    const resolveBranchAgentId = (ref: string, context: unknown): string | undefined => {
+      const wanted = ref.toLowerCase();
+      const entries = readBranchEntries(context);
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index];
+        if (entry?.type !== "custom" || entry.customType !== "subagents:record" || !entry.data) continue;
+        const data = entry.data;
+        if (data.id === ref) return typeof data.id === "string" ? data.id : undefined;
+        const handle = typeof data.handle === "string" ? data.handle.toLowerCase() : undefined;
+        const alias = typeof data.alias === "string" ? data.alias.toLowerCase() : undefined;
+        if (handle === wanted || alias === wanted) return typeof data.id === "string" ? data.id : undefined;
+      }
+      return undefined;
     };
     const recoverRunnerGate = (
       requested: string,
@@ -1466,7 +1502,7 @@ export function createSubagentsFacade(
       if (!filtered) return;
       const decorated = decorateNotificationPayload(entry.message?.content, filtered);
       (pi as any).sendMessage?.(
-        { ...entry.message, content: decorated.content, details: decorated.details },
+        { ...entry.message, content: markGeneratedMessageContent(decorated.content), details: decorated.details },
         entry.options,
       );
     };
@@ -1502,7 +1538,11 @@ export function createSubagentsFacade(
             const filtered = filterNotificationDetails(entry.details);
             if (!filtered) continue;
             const decorated = decorateNotificationPayload(entry.content, filtered);
-            entries.push({ ...entry, content: decorated.content, details: decorated.details });
+            entries.push({
+              ...entry,
+              content: markGeneratedMessageContent(decorated.content),
+              details: decorated.details,
+            });
           } else {
             entries.push(entry);
           }
@@ -1626,7 +1666,7 @@ export function createSubagentsFacade(
             ];
             const wake = pi.sendMessage({
               customType: "subagent-contact",
-              content: lines.join("\n"),
+              content: markGeneratedText(lines.join("\n")),
               display: true,
               details: {
                 agentId,
@@ -1923,12 +1963,18 @@ export function createSubagentsFacade(
             const status = result?.details?.status;
             const terminal = status !== "running" && status !== "background" && status !== "queued";
             const resolvedId = typeof result?.details?.agentId === "string" ? result.details.agentId : undefined;
+            const branchId = resolveBranchAgentId(requested, ctx);
+            if (terminal) {
+              suppressNotification(requested);
+              suppressNotification(resolvedId);
+              suppressNotification(branchId);
+            }
             let state = findRunnerStateByRef(requested, ctx);
             if (!state && resolvedId) state = runnerRuns.get(resolvedId) ?? findRunnerStateByRef(resolvedId, ctx);
             if (state) {
               const key = state.agentId ?? resolvedId ?? requested;
               if (terminal) {
-                suppressRunnerNotification(key);
+                suppressNotification(key);
                 if (!state.final && !state.gateStarted) void ensureRunnerGate(state);
                 const outcome = state.final ?? await state.donePromise;
                 result = applyGateOutcome(result, outcome);
@@ -1940,8 +1986,11 @@ export function createSubagentsFacade(
                   : result;
               }
             } else if (terminal) {
-              active.delete(requested);
-              releaseRunnerLease(requested);
+              for (const key of [requested, resolvedId, branchId]) {
+                if (!key) continue;
+                active.delete(key);
+                releaseRunnerLease(key);
+              }
               const recovered = recoverRunnerGate(requested, resolvedId, ctx);
               if (recovered) result = applyGateOutcome(result, recovered);
             }
@@ -1999,7 +2048,11 @@ export function createSubagentsFacade(
           const rawResult = await target.execute(callId, routedParams, signal, onUpdate, ctx);
           active.delete(placeholder);
           const agentId = typeof rawResult?.details?.agentId === "string" ? rawResult.details.agentId : undefined;
-          if (agentId) knownAgents.add(agentId);
+          if (agentId) {
+            knownAgents.add(agentId);
+            consumedNotificationIds.delete(agentId);
+          }
+          if (resumeId !== undefined) consumedNotificationIds.delete(resumeId);
           if (!runnerAdmission || !runnerLease || !baselineIndex) {
             if (routedParams.run_in_background && agentId) {
               active.set(agentId, routedParams.subagent_type);

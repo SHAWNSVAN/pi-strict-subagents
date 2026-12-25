@@ -95,6 +95,8 @@ subagent({ op: "reply", agent_id: "<id>", message: "<answer>" })
 
 `reply` settles the waiting child directly. Unknown agents, agents with no pending question, and already-settled questions return explicit errors. Foreground worker/runner calls fail immediately and instruct the child to return `blocked`; no wait is created. Pending waits return `blocked` and release their concurrency slot on timeout, child or parent abort, stop, or session shutdown.
 
+Extension-generated follow-up and notification messages (`subagent-contact` wakes and `subagent-notification` completion notices) begin with `[AGENT-DISPATCH]` so they are distinguishable from human input. User prompts, child questions, replies, and tool results are not marked. A completion notice is skipped when the same run's terminal result/status was already delivered to the parent through `op=result`; runs whose outcome was not delivered still notify once.
+
 ## Configuration
 
 Optional user configuration is read from `~/.pi/agent/pi-subagents-lean.json`. Malformed JSON warns and falls back to defaults. Reload Pi after changing the file.
@@ -140,6 +142,7 @@ This fork makes the following changes to the upstream lean facade:
 - Adds role boundaries: read-only reviewer, linked-worktree-only runner, background worker/runner parent contact, and configurable researcher tools.
 - Enforces a 280-character trimmed prompt limit (no path rule), foreground default, opt-in background runs, no inherited parent context, one-time worker resume, forced-foreground reviewer (serial by default), and configurable concurrency caps.
 - Adds direct `op=reply` handling, `contact_supervisor` timeout cleanup, forgiving argument inference, JSON `input` merging, and explicit help/schema errors.
+- Marks extension-generated follow-up and notification messages with `[AGENT-DISPATCH]` and skips completion notices already delivered through `op=result`.
 
 ## Development
 
