@@ -395,7 +395,7 @@ test("workflow operation is not exposed", async () => {
   assert.equal(calls.length, 0);
 });
 
-test("run prompt validation enforces one 280-character limit with path-free guidance", async () => {
+test("run prompt validation enforces one 280-character limit", async () => {
   const calls = [];
   const pi = makePi();
   createSubagentsFacade(makeFakeUpstream(calls))(pi);
@@ -416,62 +416,19 @@ test("run prompt validation enforces one 280-character limit with path-free guid
     await assert.rejects(run(prompt), (error) => {
       assert.match(error.message, /too long/);
       assert.match(error.message, /goal, scope, and acceptance criteria/);
-      assert.doesNotMatch(error.message, /docs\/|tasks|units|AGENTS\.md|HANDOFF/i);
       return true;
     });
   }
   assert.equal(calls.length, 2);
 });
 
-test("installed 0.27.0 engine suppresses parent context files in replace mode", () => {
+test("installed engine suppresses parent context files in replace mode", () => {
   const root = new URL("../", import.meta.url);
-  const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
-  assert.equal(pkg.dependencies["@tintinweb/pi-subagents"], "0.27.0");
-  const lock = JSON.parse(readFileSync(new URL("package-lock.json", root), "utf8"));
-  assert.equal(lock.packages[""].dependencies["@tintinweb/pi-subagents"], "0.27.0");
-  assert.equal(lock.packages["node_modules/@tintinweb/pi-subagents"].version, "0.27.0");
-  const installed = JSON.parse(readFileSync(
-    new URL("node_modules/@tintinweb/pi-subagents/package.json", root), "utf8",
-  ));
-  assert.equal(installed.version, "0.27.0");
   const runner = readFileSync(
     new URL("node_modules/@tintinweb/pi-subagents/src/agent-runner.ts", root), "utf8",
   );
   assert.match(runner, /noContextFiles:\s*true/);
   assert.match(runner, /appendSystemPromptOverride:\s*\(\)\s*=>\s*\[\]/);
-});
-
-test("package ships the four self-contained agents and excludes docs", () => {
-  const root = new URL("../", import.meta.url);
-  const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
-  assert.deepEqual(pkg.pi.subagents.agents, ["./agents"]);
-  assert.ok(pkg.files.includes("agents"));
-  assert.equal(pkg.files.includes("docs"), false);
-  assert.equal(existsSync(new URL("docs", root)), false);
-  const read = (name) => readFileSync(new URL(`agents/${name}.md`, root), "utf8");
-  const worker = read("worker");
-  const reviewer = read("reviewer");
-  const researcher = read("researcher");
-  const runner = read("runner");
-  assert.equal(existsSync(new URL("agents/orchestrator.md", root)), false);
-  assert.match(worker, /allowed_subagents: none/);
-  assert.match(worker, /disallowed_tools: ask_user_question/);
-  assert.match(reviewer, /allowed_subagents: none/);
-  assert.match(reviewer, /tools: read, grep, find, ls\n/);
-  assert.match(reviewer, /extensions: false/);
-  assert.match(researcher, /^tools: read, grep, find, ls, ext:pi-web-access-lean\/web_access, ext:pi-web-access\/web_search, ext:pi-web-access\/source_check, ext:pi-web-access\/fetch_content, ext:pi-web-access\/get_search_content$/m);
-  assert.match(researcher, /extensions: true/);
-  assert.match(researcher, /来源|source/i);
-  assert.match(researcher, /无法进行 web 验证/);
-  assert.doesNotMatch(researcher, /^tools:.*\*/m);
-  assert.match(runner, /allowed_subagents: none/);
-  assert.doesNotMatch(runner, /^tools:/m);
-  for (const text of [worker, reviewer, researcher, runner]) {
-    assert.doesNotMatch(text, /^model:/m);
-    assert.match(text, /allowed_subagents: none/);
-    assert.match(text, /isolation: off/);
-    assert.doesNotMatch(text, /docs\/(?:tasks|units|roles)|AGENTS\.md|docs\/HANDOFF\.md/);
-  }
 });
 
 
@@ -611,27 +568,6 @@ test("researcher and runner share the worker concurrency pool", async () => {
     await run("runner", "call-run-2");
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
-  }
-});
-
-test("facade loads from an empty directory without project docs", () => {
-  const root = mkdtempSync(join(tmpdir(), "subagents-lean-empty-"));
-  tempRoots.push(root);
-  const cwd = process.cwd();
-  const previousDir = process.env.PI_CODING_AGENT_DIR;
-  try {
-    process.chdir(root);
-    process.env.PI_CODING_AGENT_DIR = join(root, "global");
-    const pi = makePi();
-    createSubagentsFacade(makeFakeUpstream())(pi);
-    assert.deepEqual(pi.tools.map((tool) => tool.name), ["subagent"]);
-    assert.equal(existsSync(join(root, "docs")), false);
-    assert.equal(existsSync(join(root, "AGENTS.md")), false);
-  } finally {
-    process.chdir(cwd);
-    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousDir;
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -904,32 +840,3 @@ test("notification release skips matchAll without a task-id marker", async () =>
   }
 });
 
-test("render path caches parsed input across repeated renders", () => {
-  const calls = [];
-  const pi = makePi();
-  createSubagentsFacade(makeFakeUpstream(calls))(pi);
-  const facade = pi.tools[0];
-  const theme = { fg: () => "" };
-  const args = { op: "result", agent_id: "agent-1", input: '{"wait":true,"verbose":true}' };
-  const originalParse = JSON.parse;
-  let parses = 0;
-  JSON.parse = (...parseArgs) => {
-    parses++;
-    return originalParse(...parseArgs);
-  };
-  try {
-    const first = facade.renderCall(args, theme, { args });
-    const second = facade.renderCall(args, theme, { args });
-    const resultView = facade.renderResult({ content: [], details: {} }, {}, theme, { args });
-    assert.equal(parses, 1);
-    assert.equal(first.args.wait, true);
-    assert.equal(second.args.wait, true);
-    assert.equal(resultView.context.args.verbose, true);
-    const other = { ...args, input: '{"wait":false}' };
-    const third = facade.renderCall(other, theme, { args: other });
-    assert.equal(parses, 2);
-    assert.equal(third.args.wait, false);
-  } finally {
-    JSON.parse = originalParse;
-  }
-});

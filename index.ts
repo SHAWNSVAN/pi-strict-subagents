@@ -277,39 +277,19 @@ function capturePi(
 }
 
 type ParsedFacadeInput = { ok: true; value: unknown } | { ok: false; error: string };
-const MAX_PARSED_INPUT_CACHE = 32;
 
-function parseFacadeInput(
-  input: string,
-  cache: Map<string, ParsedFacadeInput>,
-): ParsedFacadeInput {
-  const cached = cache.get(input);
-  if (cached) {
-    cache.delete(input);
-    cache.set(input, cached);
-    return cached;
-  }
-  let parsed: ParsedFacadeInput;
+function parseFacadeInput(input: string): ParsedFacadeInput {
   try {
-    parsed = { ok: true, value: JSON.parse(input) as unknown };
+    return { ok: true, value: JSON.parse(input) as unknown };
   } catch (error) {
-    parsed = { ok: false, error: error instanceof Error ? error.message : String(error) };
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
-  cache.set(input, parsed);
-  if (cache.size > MAX_PARSED_INPUT_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  return parsed;
 }
 
-function renderParams(
-  params: Record<string, unknown>,
-  parseCache: Map<string, ParsedFacadeInput>,
-): Record<string, unknown> {
+function renderParams(params: Record<string, unknown>): Record<string, unknown> {
   const { op: _op, input, ...common } = params;
   if (typeof input !== "string" || !input) return common;
-  const parsed = parseFacadeInput(input, parseCache);
+  const parsed = parseFacadeInput(input);
   return parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
     ? { ...(parsed.value as Record<string, unknown>), ...common }
     : common;
@@ -493,7 +473,6 @@ async function runGit(cwd: string, args: string[], signal?: AbortSignal, context
 }
 
 export async function resolveGitWorkspace(
-  _pi: ExtensionAPI,
   cwd: string,
   signal?: AbortSignal,
 ): Promise<{ worktreeRoot: string; commonDir: string }> {
@@ -554,7 +533,6 @@ export interface RunnerWorktreeLease {
 
 export interface RunnerWorktreeReservations {
   reserve(root: string): RunnerWorktreeLease | undefined;
-  isReserved(root: string): boolean;
   releaseAll(): void;
 }
 
@@ -575,9 +553,6 @@ export function createRunnerWorktreeReservations(): RunnerWorktreeReservations {
           if (busy.get(key) === token) busy.delete(key);
         },
       };
-    },
-    isReserved(root: string) {
-      return busy.has(realpathSync(root));
     },
     releaseAll() {
       busy.clear();
@@ -718,7 +693,6 @@ export function selectRunnerGateChecks(
 }
 
 export async function resolveRunnerGate(
-  pi: ExtensionAPI,
   cwd: string,
   options: {
     config: SubagentsLeanConfig;
@@ -728,7 +702,7 @@ export async function resolveRunnerGate(
     signal?: AbortSignal;
   },
 ): Promise<{ worktreeRoot: string; commonDir: string; selected: SelectedRunnerCheck[] }> {
-  const workspace = await resolveGitWorkspace(pi, cwd, options.signal);
+  const workspace = await resolveGitWorkspace(cwd, options.signal);
   const policy = resolveRunnerGatePolicy(options.config, options.configPath, workspace.commonDir, options.configError);
   const selected = selectRunnerGateChecks(policy, options.requestedChecks, options.configPath, workspace.commonDir);
   return { ...workspace, selected };
@@ -838,7 +812,6 @@ function gateShellInvocation(command: string): { command: string; args: string[]
 }
 
 async function readGitTreeHash(
-  _pi: ExtensionAPI,
   cwd: string,
   signal: AbortSignal | undefined,
   context: string,
@@ -881,7 +854,7 @@ function gateFailureMessage(evidence: RunnerGateEvidence): string {
   return failures.length > 0 ? `runner gate failed: ${failures.join(", ")}` : "runner gate failed";
 }
 
-function appendTextContent(content: unknown, text: string, role?: string): Array<{ type: string; text: string }> {
+function appendTextContent(content: unknown, text: string): Array<{ type: string; text: string }> {
   const blocks: any[] = Array.isArray(content)
     ? content.map((entry) => ({ ...(entry as Record<string, unknown>) }))
     : content === undefined || content === null
@@ -895,7 +868,6 @@ function appendTextContent(content: unknown, text: string, role?: string): Array
   } else {
     blocks.push({ type: "text", text });
   }
-  void role;
   return blocks;
 }
 
@@ -928,7 +900,6 @@ function applyGateOutcome(rawResult: any, outcome: GateOutcome): any {
 }
 
 async function evaluateRunnerGate(
-  pi: ExtensionAPI,
   options: {
     selected: SelectedRunnerCheck[];
     worktreeRoot: string;
@@ -964,7 +935,7 @@ async function evaluateRunnerGate(
   const compareIndex = async () => {
     if (index.conclusion === "changed" || index.conclusion === "unavailable") return;
     try {
-      const hash = await readGitTreeHash(pi, options.worktreeRoot, gateController.signal, "runner gate index");
+      const hash = await readGitTreeHash(options.worktreeRoot, gateController.signal, "runner gate index");
       index.final = hash;
       index.unchanged = hash === options.baseline;
       index.conclusion = hash === options.baseline ? "unchanged" : "changed";
@@ -1254,7 +1225,6 @@ export function createSubagentsFacade(
     const resumed = new Set<string>(); // worker agent ids already resumed once
     const knownAgents = new Set<string>();
     const settledContacts = new Map<string, string>();
-    const parsedInputCache = new Map<string, ParsedFacadeInput>();
     const worktreeReservations = createRunnerWorktreeReservations();
     const runnerLeases = new Map<string, RunnerWorktreeLease>();
     const releaseRunnerLease = (key: string) => {
@@ -1285,7 +1255,7 @@ export function createSubagentsFacade(
       state.gatePromise = (async () => {
         let outcome: GateOutcome;
         try {
-          outcome = await evaluateRunnerGate(pi, {
+          outcome = await evaluateRunnerGate({
             selected: state.selected,
             worktreeRoot: state.worktreeRoot,
             baseline: state.baseline,
@@ -1756,7 +1726,6 @@ export function createSubagentsFacade(
       resumed.clear();
       knownAgents.clear();
       settledContacts.clear();
-      parsedInputCache.clear();
       spawnCount = 0;
       for (const remove of removeAgentListeners.splice(0)) remove();
     });
@@ -1804,7 +1773,7 @@ export function createSubagentsFacade(
       prepareArguments: prepareFacadeArguments,
       renderCall(args, theme, context) {
         const prepared = prepareFacadeArguments(args);
-        const routed = renderParams(prepared, parsedInputCache);
+        const routed = renderParams(prepared);
         const op = prepared.op;
         const target = tools.get(getToolName(op));
         if (target?.renderCall) {
@@ -1814,7 +1783,7 @@ export function createSubagentsFacade(
       },
       renderResult(result, options, theme, context) {
         const facadeArgs = prepareFacadeArguments(context.args);
-        const routed = renderParams(facadeArgs, parsedInputCache);
+        const routed = renderParams(facadeArgs);
         const toolName = getToolName(facadeArgs.op);
         const target = tools.get(toolName);
         if (target?.renderResult) {
@@ -1833,7 +1802,7 @@ export function createSubagentsFacade(
           // downgraded to the generic summary.
           let requested = params.input?.trim();
           if (requested?.startsWith("{") || requested?.startsWith('"')) {
-            const parsed = parseFacadeInput(requested, parsedInputCache);
+            const parsed = parseFacadeInput(requested);
             requested = parsed.ok
               ? typeof parsed.value === "string"
                 ? parsed.value
@@ -1878,7 +1847,7 @@ export function createSubagentsFacade(
         const { op: _op, input, ...common } = params;
         let advanced: Record<string, unknown> = {};
         if (input) {
-          const parsed = parseFacadeInput(input, parsedInputCache);
+          const parsed = parseFacadeInput(input);
           if (!parsed.ok) {
             throw new Error(`subagent input is invalid JSON: ${parsed.error}`);
           }
@@ -1998,7 +1967,7 @@ export function createSubagentsFacade(
           return result;
         }
         const runnerAdmission = params.op === "run" && routedParams.subagent_type === "runner"
-          ? await resolveRunnerGate(pi, ctx?.cwd, {
+          ? await resolveRunnerGate(ctx?.cwd, {
               config: resolvedConfig,
               configPath,
               configError,
@@ -2017,7 +1986,7 @@ export function createSubagentsFacade(
         let baselineIndex: string | undefined;
         try {
           baselineIndex = runnerAdmission
-            ? await readGitTreeHash(pi, runnerAdmission.worktreeRoot, signal, "runner gate baseline unavailable")
+            ? await readGitTreeHash(runnerAdmission.worktreeRoot, signal, "runner gate baseline unavailable")
             : undefined;
           const finalCap = routedParams.subagent_type === "reviewer"
             ? maxActiveReviewers

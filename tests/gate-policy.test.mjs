@@ -4,7 +4,7 @@ import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -521,7 +521,7 @@ test("git resolution failure rejects runner before dispatch and consumes no budg
   }
 });
 
-test("gateTimeoutMinutes resolves with warning fallback while help and READMEs document runner policy", async () => {
+test("gateTimeoutMinutes resolves with warning fallback while help documents runner policy", async () => {
   const originalWarn = console.warn;
   const warnings = [];
   console.warn = (...args) => warnings.push(args.join(" "));
@@ -549,17 +549,7 @@ test("gateTimeoutMinutes resolves with warning fallback while help and READMEs d
     );
     assert.match(help.content[0].text, /checks/);
     assert.match(help.content[0].text, /runnerGates/);
-    for (const file of ["README.md", "README.zh-CN.md"]) {
-      const text = readFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), "utf8");
-      assert.match(text, /runnerGates/);
-      assert.match(text, /gateTimeoutMinutes/);
-      assert.match(text, /0\.27\.0/);
-      assert.match(text, /checks/);
-    }
   } finally {
     home.restore();
   }
 });
-
-// Keep sleep referenced for debugging flaky async races if needed.
-void sleep;

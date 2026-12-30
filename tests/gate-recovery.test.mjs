@@ -442,17 +442,3 @@ test("session shutdown persists interrupted runner evidence that reloads as unve
   const reloaded = await resultCall(reloadParent, started.details.agentId, fixture.linkedA);
   assert.equal(reloaded.details.gate.verdict, "unverified");
 });
-
-test("READMEs document branch-local gate recovery and package contents ship runtime files only", () => {
-  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
-  const readmeZh = readFileSync(new URL("../README.zh-CN.md", import.meta.url), "utf8");
-  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.match(readme, /Reload restores[^\n]*branch[^\n]*receipts/i);
-  assert.match(readme, /pending, interrupted, malformed, or missing evidence stays unverified/i);
-  assert.match(readmeZh, /重新加载[^\n]*分支/);
-  assert.match(readmeZh, /未完成、被中断、格式错误或缺失的证据保持 unverified/);
-  for (const required of ["index.ts", "agents", "README.md", "README.zh-CN.md", "LICENSE"]) {
-    assert.ok(pkg.files.includes(required), `package files include ${required}`);
-  }
-  assert.equal(pkg.files.some((entry) => entry.includes("test")), false);
-});

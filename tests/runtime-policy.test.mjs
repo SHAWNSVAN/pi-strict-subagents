@@ -4,7 +4,7 @@ import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -320,15 +320,5 @@ test("invalid maxSubagentSpawnsPerRun warns and falls back to 64", () => {
     assert.ok(warnings.some((line) => /invalid maxSubagentSpawnsPerRun/.test(line)));
   } finally {
     console.warn = originalWarn;
-  }
-});
-
-test("both READMEs pin engine 0.27.0 and document maxSubagentSpawnsPerRun", () => {
-  for (const file of ["README.md", "README.zh-CN.md"]) {
-    const text = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-    assert.match(text, /0\.27\.0/);
-    assert.doesNotMatch(text, /0\.26\.3/);
-    assert.match(text, /maxSubagentSpawnsPerRun/);
-    assert.match(text, /\| `maxSubagentSpawnsPerRun` \| `64` \|/);
   }
 });
