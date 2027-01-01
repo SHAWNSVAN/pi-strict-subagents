@@ -207,7 +207,7 @@ function registerContactSupervisorTool(pi: ExtensionAPI): void {
         | ContactBridge
         | undefined;
       const manager = (ctx as any)?.sessionManager;
-      const sessionName = manager?.getSessionName?.() ?? (ctx as any)?.sessionName;
+      const sessionName = manager?.getSessionName?.();
       if (!bridge || typeof sessionName !== "string" || !sessionName) {
         return contactOutcomeResult({ status: "error", message: CONTACT_FOREGROUND_GUIDANCE });
       }
@@ -1584,7 +1584,7 @@ export function createSubagentsFacade(
       for (const [agentId, subagentType] of active) {
         if (subagentType !== "worker" && subagentType !== "runner") continue;
         if (agentId.startsWith("pending:")) continue;
-        if (sessionName === `${subagentType}#${agentId.slice(0, 8)}` || sessionName === agentId) {
+        if (sessionName === `${subagentType}#${agentId.slice(0, 8)}`) {
           return { agentId, subagentType };
         }
       }
