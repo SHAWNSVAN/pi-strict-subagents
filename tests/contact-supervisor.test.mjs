@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 const jiti = createJiti(import.meta.url, { moduleCache: false });
 const extensionModule = await jiti.import(fileURLToPath(new URL("../index.ts", import.meta.url)));
@@ -323,6 +324,71 @@ test("background question wakes idle parent with followUp and reply unblocks chi
   const secondOutcome = await secondChild;
   assert.equal(secondOutcome.details.status, "replied");
   assert.match(secondOutcome.content[0].text, /Second answer/);
+});
+
+test("real host sessionManager resolves worker/runner <type>#<id8> and rejects missing manager or raw IDs", async () => {
+  const linked = createLinkedWorktree();
+  const parent = makeParent({ maxActiveWorkers: 4 });
+  const child = makeChild();
+
+  for (const type of ["worker", "runner"]) {
+    const cwd = type === "runner" ? linked : "C:/work";
+    const id = await spawnBackground(parent, type, cwd);
+    const manager = SessionManager.inMemory(cwd);
+    assert.equal(manager.getSessionName(), undefined);
+    const sessionName = sessionNameFor(type, id);
+    manager.appendSessionInfo(sessionName);
+    assert.equal(manager.getSessionName(), sessionName);
+
+    const wait = child.tool.execute(
+      `real-manager-${type}`,
+      { question: `Question from ${type}` },
+      undefined,
+      undefined,
+      { cwd, sessionManager: manager },
+    );
+    await tick();
+    assert.equal(parent.sent.length, type === "worker" ? 1 : 2);
+    const wake = parent.sent.at(-1);
+    assert.equal(wake.message.details.agentId, id);
+    const reply = await parent.facade.execute(`real-reply-${type}`, {
+      op: "reply", agent_id: id, message: `Answer for ${type}`,
+    }, undefined, undefined, { cwd });
+    assert.equal(reply.details.status, "replied");
+    const outcome = await wait;
+    assert.equal(outcome.details.status, "replied");
+    assert.match(outcome.content[0].text, new RegExp(`Answer for ${type}`));
+  }
+
+  const activeId = await spawnBackground(parent, "worker");
+  const sentBeforeRejections = parent.sent.length;
+  const expectRejectedContact = async (callId, ctx) => {
+    const controller = new AbortController();
+    const pending = child.tool.execute(callId, { question: callId }, controller.signal, undefined, ctx);
+    const result = await Promise.race([pending, tick().then(() => null)]);
+    if (!result) {
+      controller.abort();
+      await pending;
+    }
+    assert.ok(result, `${callId} must reject immediately`);
+    assert.equal(result.details.status, "error");
+    assert.equal(result.content[0].text, CONTACT_FOREGROUND_GUIDANCE);
+  };
+
+  const rawManager = SessionManager.inMemory("C:/work");
+  rawManager.appendSessionInfo(activeId);
+  await expectRejectedContact("raw-id-contact", { cwd: "C:/work", sessionManager: rawManager });
+  await expectRejectedContact("missing-manager-contact", {
+    cwd: "C:/work",
+    sessionName: sessionNameFor("worker", activeId),
+  });
+  await expectRejectedContact("missing-method-contact", { cwd: "C:/work", sessionManager: {} });
+  assert.equal(parent.sent.length, sentBeforeRejections);
+
+  const noPending = await parent.facade.execute("reply-after-rejected-contact", {
+    op: "reply", agent_id: activeId, message: "Nothing pending",
+  }, undefined, undefined, { cwd: "C:/work" });
+  assert.equal(noPending.details.error, "no_pending_question");
 });
 
 test("background runner can contact the parent and timeout configuration validates", async () => {
