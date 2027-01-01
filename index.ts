@@ -232,21 +232,36 @@ function registerContactSupervisorTool(pi: ExtensionAPI): void {
 }
 
 const SUBAGENT_TYPE_HELP = 'Agent type: worker, reviewer, researcher, or runner.';
-const FACADE_PARAMETERS = Type.Object({
-  op: Type.Unsafe<FacadeOperation>({
-    type: "string",
-    enum: ["run", "result", "steer", "reply", "help"],
-  }),
-  prompt: Type.Optional(Type.String({ description: "Task for run." })),
-  description: Type.Optional(Type.String({ description: "3-5 word UI label for run." })),
-  subagent_type: Type.Optional(
-    Type.String({ description: SUBAGENT_TYPE_HELP }),
-  ),
-  run_in_background: Type.Optional(Type.Boolean({ description: "False waits for the result inline." })),
-  agent_id: Type.Optional(Type.String()),
-  message: Type.Optional(Type.String()),
-  input: Type.Optional(Type.String({ description: "JSON object string for advanced parameters." })),
-});
+
+function reuseAgentField(schema: any): any {
+  const descriptors = Object.getOwnPropertyDescriptors(schema);
+  delete descriptors.description;
+  return Object.create(Object.getPrototypeOf(schema), descriptors);
+}
+
+function createFacadeParameters(agentParameters: any) {
+  const agentProperties = agentParameters?.properties ?? {};
+  const forwarded: Record<string, any> = {};
+  for (const key of ["model", "thinking"]) {
+    if (agentProperties[key]) forwarded[key] = reuseAgentField(agentProperties[key]);
+  }
+  return Type.Object({
+    op: Type.Unsafe<FacadeOperation>({
+      type: "string",
+      enum: ["run", "result", "steer", "reply", "help"],
+    }),
+    prompt: Type.Optional(Type.String()),
+    description: Type.Optional(Type.String({ description: "UI label." })),
+    subagent_type: Type.Optional(
+      Type.String({ description: SUBAGENT_TYPE_HELP }),
+    ),
+    run_in_background: Type.Optional(Type.Boolean({ description: "False waits inline." })),
+    ...forwarded,
+    agent_id: Type.Optional(Type.String()),
+    message: Type.Optional(Type.String()),
+    input: Type.Optional(Type.String({ description: "Advanced JSON object." })),
+  });
+}
 
 function capturePi(
   pi: ExtensionAPI,
@@ -1791,14 +1806,15 @@ export function createSubagentsFacade(
       }
     }
 
-    const facadeTool: ToolDefinition<typeof FACADE_PARAMETERS, any, any> = {
+    const facadeParameters = createFacadeParameters(tools.get("Agent")?.parameters);
+    const facadeTool: ToolDefinition<typeof facadeParameters, any, any> = {
       name: "subagent",
       label: "Subagent",
       description: "Subagents; help has full parameters.",
-      parameters: FACADE_PARAMETERS,
+      parameters: facadeParameters,
       promptGuidelines: [
-        "subagent: op=run requires prompt (<=280 chars: goal, scope, acceptance criteria), description (3-5 words), and subagent_type (worker/reviewer/researcher/runner).",
-        "subagent: reply needs agent_id and message to answer contact_supervisor; result/steer need agent_id; steer needs message. Direct fields override input.",
+        "subagent: op=run requires prompt (<=280 chars), description, and subagent_type (worker/reviewer/researcher/runner).",
+        "subagent: reply needs agent_id and message; result/steer need agent_id; steer needs message. Direct fields override input.",
         `subagent: foreground default; parallel workers up to ${maxActiveWorkers} via run_in_background:true, await notifications. Reviewer serial (one active). If blocked, use op=result with input '{"wait":true}'. Summarize; verify.`,
       ],
       prepareArguments: prepareFacadeArguments,

@@ -38,7 +38,7 @@ pi install .
 
 ## 用法
 
-`subagent` 接受常用字段 `op`、`prompt`、`description`、`subagent_type`、`run_in_background`、`agent_id`、`message` 和 `input`。`input` 是用于高级参数的 JSON 对象字符串；直接字段会覆盖 `input` 中的同名字段。只有字段组合无歧义时才会推断缺失的 `op`；非法 JSON 或隐藏 schema 参数会明确报错。
+`subagent` 接受常用字段 `op`、`prompt`、`description`、`subagent_type`、`run_in_background`、`model`、`thinking`、`agent_id`、`message` 和 `input`。`input` 是用于高级参数的 JSON 对象字符串；直接字段会覆盖 `input` 中的同名字段。只有字段组合无歧义时才会推断缺失的 `op`；非法 JSON 或隐藏 schema 参数会明确报错。
 
 ### 角色
 
@@ -57,6 +57,19 @@ subagent({
   prompt: "Inspect the failing test, implement the smallest fix, and report verification.",
   description: "fix failing test",
   subagent_type: "worker",
+})
+```
+
+直接传 `model` 和 `thinking` 可指定该次运行的模型与思考级别，并覆盖 `input` 中的同名键：
+
+```ts
+subagent({
+  op: "run",
+  prompt: "Inspect the failing test and report verification.",
+  description: "inspect failing test",
+  subagent_type: "worker",
+  model: "openai-codex/gpt-5.6-sol",
+  thinking: "high",
 })
 ```
 

@@ -27,6 +27,8 @@ function makeFakeUpstream(calls = []) {
             prompt: Type.String(),
             description: Type.String(),
             subagent_type: Type.String(),
+            model: Type.Optional(Type.String({ description: "Upstream model override description." })),
+            thinking: Type.Optional(Type.String({ description: "Upstream thinking level description." })),
           })
         : name === "get_subagent_result"
           ? Type.Object({
@@ -277,6 +279,70 @@ test("run merges advanced JSON while direct common fields take precedence", asyn
     run_in_background: false,
     inherit_context: false,
   });
+});
+
+test("exposes model and thinking directly and lets them override input", async () => {
+  const calls = [];
+  const pi = makePi();
+  createSubagentsFacade(makeFakeUpstream(calls))(pi);
+  const facade = pi.tools[0];
+
+  assert.equal(facade.parameters.properties.model.type, "string");
+  assert.equal(facade.parameters.properties.thinking.type, "string");
+  assert.equal(facade.parameters.properties.model.description, undefined);
+  assert.equal(facade.parameters.properties.thinking.description, undefined);
+  assert.equal(Value.Check(facade.parameters, { op: "run", model: "anthropic/claude-sonnet", thinking: "high" }), true);
+  assert.equal(Value.Check(facade.parameters, { op: "run", model: 1 }), false);
+  assert.equal(Value.Check(facade.parameters, { op: "run", thinking: true }), false);
+
+  await facade.execute(
+    "call-direct-model",
+    {
+      op: "run",
+      prompt: "Inspect",
+      description: "inspect parser",
+      subagent_type: "worker",
+      model: "openai-codex/gpt-5.6-sol",
+      thinking: "high",
+      input: JSON.stringify({
+        model: "ignored/model",
+        thinking: "low",
+        marker: "kept",
+      }),
+    },
+    undefined,
+    undefined,
+    { cwd: "C:/work" },
+  );
+
+  assert.deepEqual(calls[0].params, {
+    prompt: "Inspect",
+    description: "inspect parser",
+    subagent_type: "worker",
+    model: "openai-codex/gpt-5.6-sol",
+    thinking: "high",
+    marker: "kept",
+    run_in_background: false,
+    inherit_context: false,
+  });
+
+  await facade.execute(
+    "call-direct-only",
+    {
+      op: "run",
+      prompt: "Inspect",
+      description: "inspect parser",
+      subagent_type: "worker",
+      model: "openai-codex/gpt-5.6-sol",
+      thinking: "high",
+    },
+    undefined,
+    undefined,
+    { cwd: "C:/work" },
+  );
+
+  assert.equal(calls[1].params.model, "openai-codex/gpt-5.6-sol");
+  assert.equal(calls[1].params.thinking, "high");
 });
 
 test("prepareArguments infers an omitted op only from unambiguous fields", async () => {
@@ -728,8 +794,20 @@ test("validates and routes against the real pinned upstream schemas", async () =
     const pi = makePi();
     createSubagentsFacade(stubExecute)(pi);
     const facade = pi.tools[0];
+    assert.equal(facade.parameters.properties.model.type, "string");
+    assert.equal(facade.parameters.properties.model.description, undefined);
+    assert.equal(facade.parameters.properties.thinking.type, "string");
+    assert.equal(facade.parameters.properties.thinking.description, undefined);
     const run = (op, params) => facade.execute(op, { op, ...params }, undefined, undefined, { cwd: root });
-    await run("run", { prompt: "p", description: "d", subagent_type: "worker" });
+    await run("run", {
+      prompt: "p",
+      description: "d",
+      subagent_type: "worker",
+      model: "openai-codex/gpt-5.6-sol",
+      thinking: "high",
+    });
+    assert.equal(calls[0].params.model, "openai-codex/gpt-5.6-sol");
+    assert.equal(calls[0].params.thinking, "high");
     await run("result", { agent_id: "a", input: JSON.stringify({ wait: true }) });
     await run("steer", { agent_id: "a", message: "m" });
     assert.deepEqual(calls.map((call) => call.name),

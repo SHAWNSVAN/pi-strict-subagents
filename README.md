@@ -38,7 +38,7 @@ Do not install upstream or another pi-subagents wrapper alongside this package; 
 
 ## Usage
 
-`subagent` accepts the common fields `op`, `prompt`, `description`, `subagent_type`, `run_in_background`, `agent_id`, `message`, and `input`. `input` is a JSON object string for advanced parameters; direct fields override matching keys in `input`. Missing `op` is inferred only from unambiguous run or agent fields, and invalid JSON or hidden-schema parameters fail visibly.
+`subagent` accepts the common fields `op`, `prompt`, `description`, `subagent_type`, `run_in_background`, `model`, `thinking`, `agent_id`, `message`, and `input`. `input` is a JSON object string for advanced parameters; direct fields override matching keys in `input`. Missing `op` is inferred only from unambiguous run or agent fields, and invalid JSON or hidden-schema parameters fail visibly.
 
 ### Roles
 
@@ -57,6 +57,19 @@ subagent({
   prompt: "Inspect the failing test, implement the smallest fix, and report verification.",
   description: "fix failing test",
   subagent_type: "worker",
+})
+```
+
+Pass `model` and `thinking` directly to choose the run's model and thinking level; they override matching keys in `input`:
+
+```ts
+subagent({
+  op: "run",
+  prompt: "Inspect the failing test and report verification.",
+  description: "inspect failing test",
+  subagent_type: "worker",
+  model: "openai-codex/gpt-5.6-sol",
+  thinking: "high",
 })
 ```
 
