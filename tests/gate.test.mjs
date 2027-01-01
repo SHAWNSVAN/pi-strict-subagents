@@ -615,3 +615,116 @@ test("headless agent_before_settle waits for early completion and late gate verd
   assert.match(entry.content, /Runner gate: passed/);
   assert.match(entry.content, /child done/);
 });
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("escaped grandchild holding stdout does not keep the gate, its lease, or unrelated leases held", async () => {
+  const fixture = createFixture();
+  const quickFile = join(fixture.root, "quick.flag");
+  const pidFile = join(fixture.root, "escaped.pid");
+  const holdMarker = join(fixture.root, "hold-started.txt");
+  const holdRelease = join(fixture.root, "hold-release.txt");
+  const scriptPath = join(fixture.root, "escaped-stdout.cjs");
+  writeFileSync(scriptPath, `
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const quickFile = ${JSON.stringify(quickFile)};
+const pidFile = ${JSON.stringify(pidFile)};
+const holdMarker = ${JSON.stringify(holdMarker)};
+const holdRelease = ${JSON.stringify(holdRelease)};
+if (path.basename(process.cwd()) === "linked-b") {
+  fs.appendFileSync(holdMarker, "started\\n");
+  const timer = setInterval(() => {
+    if (fs.existsSync(holdRelease)) {
+      clearInterval(timer);
+      process.stdout.write("released");
+      process.exit(0);
+    }
+  }, 10);
+} else if (fs.existsSync(quickFile)) {
+  process.stdout.write("quick-ok");
+  process.exit(0);
+} else {
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{}, 5000)"], {
+    stdio: ["ignore", "inherit", "inherit"],
+    detached: true,
+  });
+  fs.writeFileSync(pidFile, String(child.pid));
+  child.unref();
+  process.stdout.write("parent-exit");
+  process.exit(0);
+}
+`);
+  const command = `node ${JSON.stringify(scriptPath)}`;
+  const parent = makeParent(gateConfig(fixture, command, { gateTimeoutMinutes: 0.005 }), {});
+  let escapedPid;
+  try {
+    const held = await dispatch(parent, { run_in_background: true }, fixture.linkedB);
+    assert.equal(held.details.status, "background");
+    const heldId = held.details.agentId;
+    assert.equal(typeof heldId, "string");
+
+    const started = Date.now();
+    const timedOut = await dispatch(parent, {}, fixture.linkedA);
+    const elapsedMs = Date.now() - started;
+    escapedPid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : undefined;
+    assert.equal(timedOut.details.gate.verdict, "failed");
+    assert.equal(timedOut.details.gate.results[0].verdict, "timeout");
+    assert.equal(timedOut.details.gate.results[0].timedOut, true);
+    assert.equal(timedOut.details.gate.results[0].killed, true);
+    assert.ok(elapsedMs < 3000, `gate should settle without waiting for pipe close, took ${elapsedMs}ms`);
+    assert.ok(escapedPid && processAlive(escapedPid), "escaped grandchild should still be alive when the gate returns");
+
+    writeFileSync(quickFile, "1");
+    const next = await dispatch(parent, {}, fixture.linkedA);
+    assert.equal(next.details.gate.verdict, "passed");
+    assert.equal(next.details.gate.results[0].verdict, "passed");
+
+    await assert.rejects(() => dispatch(parent, {}, fixture.linkedB), /busy/i);
+
+    parent.pi.events.emit("subagents:completed", { id: heldId, status: "completed" });
+    await waitFor(() => existsSync(holdMarker), "held runner gate did not start");
+    writeFileSync(holdRelease, "go");
+    const other = await resultCall(parent, heldId, fixture.linkedB);
+    assert.equal(other.details.gate.verdict, "passed");
+  } finally {
+    if (escapedPid) {
+      try { process.kill(escapedPid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  }
+});
+
+test("normal completion and default gate timeout still wait for stdout close and release the lease", async () => {
+  const fixture = createFixture();
+  const scriptPath = join(fixture.root, "delayed-close.cjs");
+  writeFileSync(scriptPath, `
+const { spawn } = require("node:child_process");
+const child = spawn(process.execPath, ["-e", "setTimeout(()=>{}, 400)"], {
+  stdio: ["ignore", "inherit", "inherit"],
+});
+child.unref();
+process.stdout.write("normal-ok");
+process.exit(0);
+`);
+  const command = `node ${JSON.stringify(scriptPath)}`;
+  const parent = makeParent(gateConfig(fixture, command), {});
+
+  const started = Date.now();
+  const result = await dispatch(parent, {}, fixture.linkedA);
+  const elapsedMs = Date.now() - started;
+  assert.equal(result.details.gate.verdict, "passed");
+  assert.equal(result.details.gate.results[0].verdict, "passed");
+  assert.equal(result.details.gate.results[0].exitCode, 0);
+  assert.ok(elapsedMs >= 350, `normal gate should wait for stdout close, took ${elapsedMs}ms`);
+
+  const next = await dispatch(parent, {}, fixture.linkedA);
+  assert.equal(next.details.gate.verdict, "passed");
+});

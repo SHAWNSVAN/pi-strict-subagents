@@ -1,0 +1,251 @@
+{
+  "metadata": {
+    "baselineHead": "25617120ed6d2ed462f9954ef7f7286da55c2908",
+    "worktreeStatusShort": "M index.ts\n M tests/gate.test.mjs\n?? experiments/",
+    "node": "v26.15.1",
+    "platform": "darwin"
+  },
+  "scenarios": {
+    "normalExit": {
+      "observationWindowMs": 3000,
+      "settled": true,
+      "outcomeKind": "fulfilled",
+      "elapsedMs": 111,
+      "result": {
+        "status": "completed",
+        "gate": {
+          "verdict": "passed",
+          "checks": [
+            "test"
+          ],
+          "startedAt": 1798828534229,
+          "completedAt": 1798828534309,
+          "durationMs": 80,
+          "indexConclusion": "unchanged",
+          "results": [
+            {
+              "name": "test",
+              "verdict": "passed",
+              "exitCode": 0,
+              "signal": null,
+              "killed": false,
+              "timedOut": false,
+              "interrupted": false,
+              "durationMs": 58
+            }
+          ]
+        },
+        "text": "child ok agent-1\n\nRunner gate: passed (test; staged index unchanged).\n- test: passed (exit 0)"
+      },
+      "persistedGate": {
+        "count": 1,
+        "verdict": "passed",
+        "agentId": "agent-1",
+        "durationMs": 80
+      },
+      "leaseProbeAfterSettle": {
+        "state": "free",
+        "error": "probe-reached-upstream",
+        "reachedUpstream": true,
+        "agentCalls": 1
+      }
+    },
+    "timeout": {
+      "observationWindowMs": 3000,
+      "configuredTimeoutMs": 120,
+      "settled": true,
+      "outcomeKind": "fulfilled",
+      "elapsedMs": 173,
+      "result": {
+        "isError": true,
+        "status": "error",
+        "error": "runner gate failed: test timeout",
+        "gate": {
+          "verdict": "failed",
+          "checks": [
+            "test"
+          ],
+          "startedAt": 1798828534431,
+          "completedAt": 1798828534576,
+          "durationMs": 145,
+          "indexConclusion": "unchanged",
+          "results": [
+            {
+              "name": "test",
+              "verdict": "timeout",
+              "exitCode": null,
+              "signal": "SIGTERM",
+              "killed": true,
+              "timedOut": true,
+              "interrupted": false,
+              "durationMs": 122
+            }
+          ]
+        },
+        "text": "child ok agent-1\n\nRunner gate: failed (test; staged index unchanged).\n- test: timeout (no exit code, killed, timed out)\ntest: timed out"
+      },
+      "persistedGate": {
+        "count": 1,
+        "verdict": "failed",
+        "agentId": "agent-1",
+        "durationMs": 145
+      },
+      "leaseProbeAfterSettle": {
+        "state": "free",
+        "error": "probe-reached-upstream",
+        "reachedUpstream": true,
+        "agentCalls": 1
+      }
+    },
+    "stdoutDelayedSameGroup": {
+      "observationWindowMs": 3000,
+      "holdMs": 800,
+      "sameProcessGroup": true,
+      "settled": true,
+      "outcomeKind": "fulfilled",
+      "elapsedMs": 980,
+      "delayedUntilPipeClose": true,
+      "grandchildPid": 93789,
+      "grandchildAliveAfterSettle": false,
+      "result": {
+        "status": "completed",
+        "gate": {
+          "verdict": "passed",
+          "checks": [
+            "test"
+          ],
+          "startedAt": 1798828534709,
+          "completedAt": 1798828535663,
+          "durationMs": 954,
+          "indexConclusion": "unchanged",
+          "results": [
+            {
+              "name": "test",
+              "verdict": "passed",
+              "exitCode": 0,
+              "signal": null,
+              "killed": false,
+              "timedOut": false,
+              "interrupted": false,
+              "durationMs": 920
+            }
+          ]
+        },
+        "text": "child ok agent-1\n\nRunner gate: passed (test; staged index unchanged).\n- test: passed (exit 0)"
+      },
+      "persistedGate": {
+        "count": 1,
+        "verdict": "passed",
+        "agentId": "agent-1",
+        "durationMs": 954
+      },
+      "leaseProbeAfterSettle": {
+        "state": "free",
+        "error": "probe-reached-upstream",
+        "reachedUpstream": true,
+        "agentCalls": 1
+      }
+    },
+    "stdoutDelayedEscapedGroup": {
+      "observationWindowMs": 1200,
+      "configuredTimeoutMs": 300,
+      "holdMs": 2500,
+      "sameProcessGroup": false,
+      "grandchildPid": 94070,
+      "grandchildAliveAtObservation": true,
+      "atObservation": {
+        "elapsedMs": 368,
+        "dispatchSettled": true,
+        "dispatchOutcomeKind": "fulfilled",
+        "leaseProbe": {
+          "state": "free",
+          "error": "probe-reached-upstream",
+          "reachedUpstream": true,
+          "agentCalls": 1
+        },
+        "resultProbeKind": "fulfilled"
+      },
+      "cleanup": {
+        "pid": 94070,
+        "attempted": true,
+        "aliveAfter": false,
+        "holdMs": 2500,
+        "note": "SIGKILL escaped grandchild after observation window",
+        "aliveAtScenarioEnd": false
+      },
+      "afterCleanup": {
+        "elapsedMs": 413,
+        "dispatchOutcomeKind": "fulfilled",
+        "resultOutcomeKind": "fulfilled",
+        "result": {
+          "isError": true,
+          "status": "error",
+          "error": "runner gate failed: test timeout",
+          "gate": {
+            "verdict": "failed",
+            "checks": [
+              "test"
+            ],
+            "startedAt": 1798828535877,
+            "completedAt": 1798828536204,
+            "durationMs": 327,
+            "indexConclusion": "unchanged",
+            "results": [
+              {
+                "name": "test",
+                "verdict": "timeout",
+                "exitCode": 0,
+                "signal": null,
+                "killed": true,
+                "timedOut": true,
+                "interrupted": false,
+                "durationMs": 302
+              }
+            ]
+          },
+          "text": "child ok agent-1\n\nRunner gate: failed (test; staged index unchanged).\n- test: timeout (exit 0, killed, timed out)\ntest: parent-exit\ntest: timed out"
+        },
+        "resultReturned": {
+          "isError": true,
+          "status": "error",
+          "error": "runner gate failed: test timeout",
+          "gate": {
+            "verdict": "failed",
+            "checks": [
+              "test"
+            ],
+            "startedAt": 1798828535877,
+            "completedAt": 1798828536204,
+            "durationMs": 327,
+            "indexConclusion": "unchanged",
+            "results": [
+              {
+                "name": "test",
+                "verdict": "timeout",
+                "exitCode": 0,
+                "signal": null,
+                "killed": true,
+                "timedOut": true,
+                "interrupted": false,
+                "durationMs": 302
+              }
+            ]
+          },
+          "text": "result child ok\n\nRunner gate: failed (test; staged index unchanged).\n- test: timeout (exit 0, killed, timed out)\ntest: parent-exit\ntest: timed out"
+        },
+        "persistedGate": {
+          "count": 1,
+          "verdict": "failed",
+          "agentId": "agent-1",
+          "durationMs": 327
+        },
+        "leaseProbe": {
+          "state": "free",
+          "error": "probe-reached-upstream",
+          "reachedUpstream": true,
+          "agentCalls": 1
+        }
+      }
+    }
+  }
+}

@@ -47,6 +47,9 @@ function runCommandBoundary(
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let exited = false;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
     const proc = spawn(command, args, {
@@ -68,23 +71,33 @@ function runCommandBoundary(
         try { proc.kill(signal); } catch { /* already exited */ }
       }
     };
-    const terminate = () => {
-      killTree("SIGTERM");
-      forceKillTimer = setTimeout(() => killTree("SIGKILL"), PROCESS_KILL_GRACE_MS);
-      forceKillTimer.unref?.();
-    };
-    const onAbort = () => {
-      if (aborted) return;
-      aborted = true;
-      terminate();
-    };
     const finish = (code: number | null, signal: NodeJS.Signals | null, error?: string) => {
       if (settled) return;
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       options.signal?.removeEventListener("abort", onAbort);
+      proc.stdout?.destroy();
+      proc.stderr?.destroy();
       resolve({ stdout, stderr, code, signal, timedOut, aborted, error });
+    };
+    const terminate = () => {
+      killTree("SIGTERM");
+      forceKillTimer = setTimeout(() => {
+        killTree("SIGKILL");
+        finish(exitCode, exitSignal ?? "SIGKILL");
+      }, PROCESS_KILL_GRACE_MS);
+      forceKillTimer.unref?.();
+    };
+    const onAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (exited) {
+        finish(exitCode, exitSignal);
+        return;
+      }
+      terminate();
     };
     proc.stdout?.on("data", (chunk) => { stdout = append(stdout, chunk); });
     proc.stderr?.on("data", (chunk) => { stderr = append(stderr, chunk); });
@@ -92,11 +105,21 @@ function runCommandBoundary(
       if (!proc.pid) finish(null, null, error.message);
       else stderr = append(stderr, error.message);
     });
-    proc.on("close", (code, signal) => finish(code, signal));
+    proc.on("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      if (timedOut || aborted) finish(code, signal);
+    });
+    proc.on("close", (code, signal) => finish(code ?? exitCode, signal ?? exitSignal));
     if (options.signal) options.signal.addEventListener("abort", onAbort, { once: true });
     if (options.timeoutMs && options.timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {
         timedOut = true;
+        if (exited) {
+          finish(exitCode, exitSignal);
+          return;
+        }
         terminate();
       }, options.timeoutMs);
     }
