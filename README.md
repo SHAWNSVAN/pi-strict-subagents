@@ -99,7 +99,7 @@ Extension-generated follow-up and notification messages (`subagent-contact` wake
 
 ## Configuration
 
-Optional user configuration is read from `~/.pi/agent/pi-subagents-lean.json`. Malformed JSON warns and falls back to defaults. Reload Pi after changing the file.
+Optional user configuration is read from `pi-subagents-lean.json` in the Pi agent directory (`~/.pi/agent` by default, or `PI_CODING_AGENT_DIR`/`getAgentDir()` when customized). Malformed JSON warns and falls back to defaults. Reload Pi after changing the file.
 
 | Key | Default | Behavior |
 | --- | --- | --- |
@@ -109,7 +109,7 @@ Optional user configuration is read from `~/.pi/agent/pi-subagents-lean.json`. M
 | `gateTimeoutMinutes` | `10` | Timeout for each host-run runner gate check command. Must be a positive finite number; invalid values warn and fall back to `10`. |
 | `runnerGates` | none | Repository runner gate policy keyed by the canonical absolute Git common directory. Each entry has mandatory `defaults` (check names) and `checks` (name to shell command). Runner advanced input `{"checks":["name"]}` only adds distinct configured names after defaults; raw commands, legacy `gate`, unknown names, invalid policy, and non-runner `checks` are rejected before dispatch. No matching policy or no selected checks means unverified. |
 | `contactTimeoutMinutes` | `20` | Wait limit for a pending `contact_supervisor` question. Must be a positive finite number; non-positive or malformed values warn and fall back to `20`. |
-| `researcherTools` | built-in allowlist | Array of valid `ext:<extension>[/<tool>]` or `mcp__<tool>` selectors that replaces the researcher's web tool allowlist. Invalid values fail visibly. |
+| `researcherTools` | built-in allowlist | Array of valid `ext:<extension>[/<tool>]` or `mcp__<tool>` selectors that replaces the researcher's web tool allowlist. Invalid values warn, fall back to the packaged researcher agent, and leave other tools available. |
 
 The default `researcherTools` allowlist is:
 
@@ -129,7 +129,7 @@ Example runner policy (key is the canonical Git common directory; sibling linked
 
 Each selected check runs once through the platform shell in the linked worktree. The host captures `git write-tree` before dispatch and compares the staged index after the child and after each check; nonzero exit, signal, timeout, abort, or an index change fails. Results carry `details.gate` with check names, verdict, timing, exit/kill state, and index conclusion; failure sets `isError` and error status, retains the child result, and bounds visible output without saving raw logs. Background notices and result lookups wait for the same single verdict; a lookup cancels a pending notice and never reruns checks. Reload restores only the structured branch receipts keyed by agent ID (lookup by ID or handle); pending, interrupted, malformed, or missing evidence stays unverified without rerunning checks, and receipts never store command output.
 
-When `researcherTools` differs from the default, the facade materializes a generated `researcher.md` in the Pi agent directory (`~/.pi/agent/agents/researcher.md` by default). Removing the override or restoring the default removes that generated file. A user-authored `researcher.md` is never overwritten or removed; conflicting custom configuration fails visibly.
+When `researcherTools` differs from the default, the facade materializes a generated `researcher.md` in the Pi agent directory (`~/.pi/agent/agents/researcher.md` by default). Removing the override, restoring the default, or supplying an invalid `researcherTools` value removes that generated file. A user-authored `researcher.md` is never overwritten or removed; conflicting custom configuration or a generation write failure warns and keeps the plugin loaded with other tools available.
 
 ## Upstream and fork changes
 

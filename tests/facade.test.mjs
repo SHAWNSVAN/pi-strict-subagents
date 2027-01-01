@@ -443,6 +443,9 @@ test("researcherTools defaults, overrides, and invalid values are visible", asyn
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const agentsDir = fileURLToPath(new URL("../agents", import.meta.url));
   const load = () => loadCustomAgents(project, false, { packageDirs: [agentsDir], packageFiles: [] });
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
   try {
     process.env.PI_CODING_AGENT_DIR = globalDir;
     const defaultResearcher = load().get("researcher");
@@ -454,6 +457,7 @@ test("researcherTools defaults, overrides, and invalid values are visible", asyn
 
     const override = ["ext:custom-web/search", "mcp__web__fetch"];
     createSubagentsFacade(makeFakeUpstream(), { researcherTools: override })(makePi());
+    assert.deepEqual(warnings, []);
     const overridden = load().get("researcher");
     assert.ok(overridden);
     assert.equal(overridden.sourcePath, join(globalDir, "agents", "researcher.md"));
@@ -485,22 +489,63 @@ test("researcherTools defaults, overrides, and invalid values are visible", asyn
     createSubagentsFacade(makeFakeUpstream(), {})(makePi());
     assert.equal(readFileSync(generatedPath, "utf8"), userContent);
     assert.equal(load().get("researcher")?.systemPrompt, "User custom prompt.");
-    assert.throws(
-      () => createSubagentsFacade(makeFakeUpstream(), { researcherTools: override }),
-      /already exists/,
-    );
+    warnings.length = 0;
+    createSubagentsFacade(makeFakeUpstream(), { researcherTools: override })(makePi());
+    assert.ok(warnings.some((line) => /cannot generate researcher agent/.test(line) && /already exists/.test(line)));
     assert.equal(readFileSync(generatedPath, "utf8"), userContent);
 
     const worker = load().get("worker");
     assert.equal(worker.extSelectors, undefined);
 
     for (const researcherTools of ["ext:foo", ["web_search"], ["ext:"], [42], ["ext:foo bar"]]) {
-      assert.throws(
-        () => createSubagentsFacade(makeFakeUpstream(), { researcherTools }),
-        /researcherTools/,
-      );
+      warnings.length = 0;
+      const invalidPi = makePi();
+      assert.doesNotThrow(() => createSubagentsFacade(makeFakeUpstream(), { researcherTools })(invalidPi));
+      assert.deepEqual(invalidPi.tools.map((tool) => tool.name), ["subagent"]);
+      assert.ok(warnings.some((line) => /pi-subagents-lean/.test(line) && /invalid researcherTools/.test(line)));
+      assert.equal(readFileSync(generatedPath, "utf8"), userContent);
     }
+
+    const validDir = join(root, "valid-agent");
+    mkdirSync(validDir, { recursive: true });
+    writeFileSync(join(validDir, "pi-subagents-lean.json"), JSON.stringify({ researcherTools: ["ext:file-config/search"] }));
+    process.env.PI_CODING_AGENT_DIR = validDir;
+    warnings.length = 0;
+    const validPi = makePi();
+    createSubagentsFacade()(validPi);
+    assert.equal(existsSync(join(validDir, "agents", "researcher.md")), true);
+    const fileConfigured = load().get("researcher");
+    assert.equal(fileConfigured.sourcePath, join(validDir, "agents", "researcher.md"));
+    assert.deepEqual(fileConfigured.extSelectors, ["ext:file-config/search"]);
+    assert.deepEqual(warnings.filter((line) => line.includes("[pi-subagents-lean]")), []);
+
+    const invalidDir = join(root, "invalid-agent");
+    mkdirSync(invalidDir, { recursive: true });
+    writeFileSync(join(invalidDir, "pi-subagents-lean.json"), JSON.stringify({ researcherTools: ["web_search"] }));
+    process.env.PI_CODING_AGENT_DIR = invalidDir;
+    warnings.length = 0;
+    const invalidFilePi = makePi();
+    assert.doesNotThrow(() => createSubagentsFacade()(invalidFilePi));
+    assert.deepEqual(invalidFilePi.tools.map((tool) => tool.name), ["subagent"]);
+    assert.ok(warnings.some((line) => /pi-subagents-lean/.test(line) && /invalid researcherTools/.test(line)));
+    assert.equal(existsSync(join(invalidDir, "agents", "researcher.md")), false);
+    assert.equal(load().get("researcher").sourcePath, join(agentsDir, "researcher.md"));
+    const invalidHelp = await invalidFilePi.tools[0].execute("invalid-config-help", { op: "help" }, undefined, undefined, { cwd: root });
+    assert.match(invalidHelp.content[0].text, /Subagent operations: run/);
+
+    const failingDir = join(root, "failing-agent");
+    const blockedTarget = join(failingDir, "agents", "researcher.md");
+    mkdirSync(blockedTarget, { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = failingDir;
+    warnings.length = 0;
+    const failingPi = makePi();
+    assert.doesNotThrow(() => createSubagentsFacade(makeFakeUpstream(), { researcherTools: override })(failingPi));
+    assert.deepEqual(failingPi.tools.map((tool) => tool.name), ["subagent"]);
+    assert.ok(warnings.some((line) => /cannot generate researcher agent/.test(line) && line.includes(blockedTarget)));
+    const failingHelp = await failingPi.tools[0].execute("write-failure-help", { op: "help" }, undefined, undefined, { cwd: root });
+    assert.match(failingHelp.content[0].text, /Subagent operations: run/);
   } finally {
+    console.warn = originalWarn;
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousDir;
     rmSync(root, { recursive: true, force: true });

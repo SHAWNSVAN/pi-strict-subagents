@@ -564,11 +564,13 @@ test("malformed config warns and falls back to default timeout without crashing"
   const root = mkdtempSync(join(tmpdir(), "subagents-lean-contact-config-"));
   tempRoots.push(root);
   const previousHome = process.env.HOME;
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const warnings = [];
   const originalWarn = console.warn;
   console.warn = (...args) => warnings.push(args.join(" "));
   try {
     process.env.HOME = root;
+    delete process.env.PI_CODING_AGENT_DIR;
     mkdirSync(join(root, ".pi", "agent"), { recursive: true });
     const configPath = join(root, ".pi", "agent", "pi-subagents-lean.json");
     writeFileSync(configPath, "{ not json");
@@ -584,6 +586,8 @@ test("malformed config warns and falls back to default timeout without crashing"
     console.warn = originalWarn;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -8,7 +8,6 @@ import subagents from "@tintinweb/pi-subagents/src/index.ts";
 import { Text } from "@earendil-works/pi-tui";
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 const COLLAPSED_DISPLAY_SERVICE = Symbol.for(
   "@local/pi-collapsed-tools.display-service.v1",
@@ -364,6 +363,17 @@ export function validateResearcherTools(value: unknown): string[] {
   return value as string[];
 }
 
+function resolveResearcherTools(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  try {
+    return validateResearcherTools(value);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[pi-subagents-lean] ignoring invalid researcherTools; using the packaged researcher agent: ${message}`);
+    return undefined;
+  }
+}
+
 const RESEARCHER_GENERATED_MARKER = "<!-- pi-subagents-lean: generated from researcherTools -->";
 const RESEARCHER_SCOPE_SENTINEL = "ext:pi-web-access/__pi_subagents_lean_no_tools__";
 
@@ -516,7 +526,7 @@ function prepareFacadeArguments(args: unknown): any {
 // Delegation policy (merged from the standalone delegation-policy extension):
 // concurrency caps, not per-turn caps. Defaults are conservative for a
 // laptop also running a local reviewer model: two workers, one reviewer
-// (always foreground). Override in ~/.pi/agent/pi-subagents-lean.json:
+// (always foreground). Override in pi-subagents-lean.json in the Pi agent directory:
 // {"maxActiveWorkers": 2, "maxActiveReviewers": 1} (reload Pi to apply).
 // Active background runs are tracked by agent id and released on their
 // completion notification or a result lookup; caps are enforced here, not
@@ -1168,7 +1178,7 @@ function normalizeStoredRunnerGateEvidence(raw: unknown): RunnerGateEvidence | u
 }
 
 function configFilePath(): string {
-  return join(homedir(), ".pi", "agent", "pi-subagents-lean.json");
+  return join(getAgentDir(), "pi-subagents-lean.json");
 }
 
 function loadConfig(target: string = configFilePath()): { config: SubagentsLeanConfig; error?: string } {
@@ -1202,11 +1212,17 @@ export function createSubagentsFacade(
   const contactTimeoutMs = resolveContactTimeoutMinutes(resolvedConfig) * 60_000;
   const maxSubagentSpawnsPerRun = resolveMaxSubagentSpawnsPerRun(resolvedConfig);
   const gateTimeoutMinutes = resolveGateTimeoutMinutes(resolvedConfig);
-  const researcherTools = resolvedConfig.researcherTools === undefined
-    ? undefined
-    : validateResearcherTools(resolvedConfig.researcherTools);
+  const researcherTools = resolveResearcherTools(resolvedConfig.researcherTools);
   if (researcherTools && JSON.stringify(researcherTools) !== JSON.stringify(DEFAULT_RESEARCHER_TOOLS)) {
-    materializeResearcherAgent(researcherTools);
+    try {
+      materializeResearcherAgent(researcherTools);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[pi-subagents-lean] cannot generate researcher agent at ${researcherAgentTarget()}; ` +
+        `using the packaged researcher agent: ${message}`,
+      );
+    }
   } else {
     removeGeneratedResearcherAgent();
   }
@@ -1846,7 +1862,7 @@ export function createSubagentsFacade(
           }, null, 2)}`;
           const contactHelp = `contact_supervisor -> child tool\n\n${CONTACT_SUPERVISOR_DESCRIPTION}\n\nParameters:\n${JSON.stringify(CONTACT_SUPERVISOR_PARAMETERS, null, 2)}`;
           const runGateHelp = requested === "run"
-            ? "\n\nRunner advanced input (names only): {\"checks\":[\"name\"]} adds distinct named checks after the mandatory defaults from runnerGates in ~/.pi/agent/pi-subagents-lean.json. Raw commands, legacy gate, unknown names, invalid policy, and non-runner checks are rejected before dispatch; no policy or no selected checks means unverified. Each check runs once in the linked worktree through the platform shell, the staged index is compared before and after the child and each check, and failures set isError with details.gate; background notices and result lookups wait for that one verdict and never rerun checks."
+            ? "\n\nRunner advanced input (names only): {\"checks\":[\"name\"]} adds distinct named checks after the mandatory defaults from runnerGates in pi-subagents-lean.json in the Pi agent directory. Raw commands, legacy gate, unknown names, invalid policy, and non-runner checks are rejected before dispatch; no policy or no selected checks means unverified. Each check runs once in the linked worktree through the platform shell, the staged index is compared before and after the child and each check, and failures set isError with details.gate; background notices and result lookups wait for that one verdict and never rerun checks."
             : "";
           const text = helpTool
             ? `${requested} -> ${helpToolName}\n\n${helpTool.description ?? ""}\n\nParameters:\n${JSON.stringify(helpTool.parameters, null, 2)}${runGateHelp}`

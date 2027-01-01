@@ -99,7 +99,7 @@ subagent({ op: "reply", agent_id: "<id>", message: "<answer>" })
 
 ## 配置
 
-可选的用户配置从 `~/.pi/agent/pi-subagents-lean.json` 读取。JSON 格式错误时会警告并回退默认值。修改文件后需 reload Pi。
+可选的用户配置从 Pi agent 目录下的 `pi-subagents-lean.json` 读取（默认 `~/.pi/agent`，自定义 `PI_CODING_AGENT_DIR`/`getAgentDir()` 时跟随实际目录）。JSON 格式错误时会警告并回退默认值。修改文件后需 reload Pi。
 
 | 键 | 默认值 | 行为 |
 | --- | --- | --- |
@@ -109,7 +109,7 @@ subagent({ op: "reply", agent_id: "<id>", message: "<answer>" })
 | `gateTimeoutMinutes` | `10` | 每个宿主执行 runner gate 检查命令的超时时间。必须为正有限数字；非法值会警告并回退到 `10`。 |
 | `runnerGates` | 无 | 仓库级 runner gate 策略，以 Git canonical 绝对 common directory 为键。每项包含强制的 `defaults`（检查名）与 `checks`（名称到 shell 命令）。runner 高级输入 `{"checks":["name"]}` 只能在 defaults 之后追加去重后的已配置名称；原始命令、旧版 `gate`、未知名称、非法策略以及非 runner 的 `checks` 都在派发前拒绝。没有匹配策略或没有选中检查时明确为 unverified。 |
 | `contactTimeoutMinutes` | `20` | 等待中的 `contact_supervisor` 问题超时时间。必须为正有限数字；非正数或非法值会警告并回退到 `20`。 |
-| `researcherTools` | 内置允许列表 | 合法的 `ext:<extension>[/<tool>]` 或 `mcp__<tool>` selector 数组，用于替换 researcher 的 web 工具允许列表。非法值会明确报错。 |
+| `researcherTools` | 内置允许列表 | 合法的 `ext:<extension>[/<tool>]` 或 `mcp__<tool>` selector 数组，用于替换 researcher 的 web 工具允许列表。非法值会告警并回退到内置 researcher agent，其他工具仍可用。 |
 
 默认 `researcherTools` 允许列表为：
 
@@ -129,7 +129,7 @@ runner 策略示例（键为 Git canonical common directory；兄弟链接 workt
 
 每个选中的检查都通过平台 shell 在链接 worktree 中运行一次。宿主在派发前记录 `git write-tree` 基线，并在子代理结束后及每个检查后比较暂存区索引；非零退出、信号、超时、中止或索引变化都判失败。结果携带 `details.gate`，包含检查名、结论、计时、退出/终止状态和索引结论；失败会设置 `isError` 与错误状态，保留子代理结果，并仅展示有界输出而不保存原始日志。后台通知与结果查询等待同一个唯一结论；查询会取消待发送通知，且不会重跑检查。重新加载时只恢复分支上按 agent ID 记录的结构化回执（可按 ID 或 handle 查询）；未完成、被中断、格式错误或缺失的证据保持 unverified，不会重跑检查，回执也不保存命令输出。
 
-`researcherTools` 与默认允许列表不同时，外壳会在 Pi agent 目录生成 `researcher.md`（默认路径为 `~/.pi/agent/agents/researcher.md`）。移除该配置或恢复默认允许列表时，会删除这个生成文件。用户自行编写的 `researcher.md` 不会被覆盖或删除；冲突的自定义配置会明确报错。
+`researcherTools` 与默认允许列表不同时，外壳会在 Pi agent 目录生成 `researcher.md`（默认路径为 `~/.pi/agent/agents/researcher.md`）。移除该配置、恢复默认允许列表或 `researcherTools` 非法时，会删除这个生成文件。用户自行编写的 `researcher.md` 不会被覆盖或删除；冲突的自定义配置或生成文件写入失败会告警，插件继续加载且其他工具仍可用。
 
 ## 上游与本 fork 的差异
 

@@ -46,8 +46,9 @@ function isolateHome(config) {
   const previousHome = process.env.HOME;
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.HOME = root;
-  process.env.PI_CODING_AGENT_DIR = join(root, "pi-agent");
-  const configPath = join(root, ".pi", "agent", "pi-subagents-lean.json");
+  const agentDir = join(root, "pi-agent");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const configPath = join(agentDir, "pi-subagents-lean.json");
   if (config !== undefined) {
     mkdirSync(dirname(configPath), { recursive: true });
     writeFileSync(configPath, typeof config === "string" ? config : JSON.stringify(config));
@@ -584,5 +585,101 @@ test("gateTimeoutMinutes resolves with warning fallback while help documents run
     assert.match(help.content[0].text, /runnerGates/);
   } finally {
     home.restore();
+  }
+});
+
+test("config path follows the default and custom Pi agent directories without fallback", async () => {
+  const fixture = createFixture();
+  const root = mkdtempSync(join(tmpdir(), "config-agent-dir-"));
+  tempRoots.push(root);
+  const previousHome = process.env.HOME;
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const originalWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+  const writeConfig = (agentDir, config) => {
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "pi-subagents-lean.json"), typeof config === "string" ? config : JSON.stringify(config));
+  };
+  const gatePolicy = {
+    runnerGates: {
+      [fixture.commonDir]: { defaults: ["test"], checks: { test: 'node -e "process.exit(0)"' } },
+    },
+  };
+  try {
+    const defaultHome = join(root, "default-home");
+    process.env.HOME = defaultHome;
+    delete process.env.PI_CODING_AGENT_DIR;
+    writeConfig(join(defaultHome, ".pi", "agent"), { maxSubagentSpawnsPerRun: 1, ...gatePolicy });
+    const defaultParent = makeParent(undefined, {});
+    const defaultRun = await dispatch(defaultParent, {}, fixture.linkedA);
+    assert.deepEqual(defaultRun.details.gate.checks, ["test"]);
+    assert.equal(defaultRun.details.gate.verdict, "passed");
+    const defaultExhausted = await rejection(dispatch(defaultParent, {}, fixture.linkedB));
+    assert.match(defaultExhausted.message, /spawn budget exhausted/);
+    assert.match(defaultExhausted.message, /1\/1/);
+    assert.deepEqual(warnings, []);
+
+    const customHome = join(root, "custom-home");
+    const customAgentDir = join(root, "custom-agent");
+    const malformedDefaultPath = join(customHome, ".pi", "agent", "pi-subagents-lean.json");
+    process.env.HOME = customHome;
+    process.env.PI_CODING_AGENT_DIR = customAgentDir;
+    writeConfig(join(customHome, ".pi", "agent"), "{ not json");
+    writeConfig(customAgentDir, { maxActiveWorkers: 1, maxSubagentSpawnsPerRun: 2, ...gatePolicy });
+    const hooks = {
+      async onAgent({ nextId }) {
+        await sleep(60);
+        return {
+          content: [{ type: "text", text: "ok" }],
+          details: { status: "completed", agentId: nextId() },
+        };
+      },
+    };
+    const customParent = makeParent(undefined, undefined, hooks);
+    const outcomes = await Promise.allSettled([
+      dispatch(customParent, {}, fixture.linkedA),
+      dispatch(customParent, {}, fixture.linkedB),
+    ]);
+    const fulfilled = outcomes.filter((entry) => entry.status === "fulfilled");
+    const rejected = outcomes.filter((entry) => entry.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].reason.message, /concurrency limit/i);
+    assert.equal(customParent.calls.length, 1);
+    assert.equal(fulfilled[0].value.details.gate.verdict, "passed");
+    const customSecond = await dispatch(customParent, {}, fixture.linkedA);
+    assert.equal(customSecond.details.gate.verdict, "passed");
+    const customExhausted = await rejection(dispatch(customParent, {}, fixture.linkedB));
+    assert.match(customExhausted.message, /spawn budget exhausted/);
+    assert.match(customExhausted.message, /2\/2/);
+    assert.equal(warnings.some((line) => line.includes(malformedDefaultPath)), false);
+    assert.deepEqual(warnings, []);
+
+    process.env.HOME = join(root, "empty-home");
+    delete process.env.PI_CODING_AGENT_DIR;
+    const defaultWithoutConfig = makeParent(undefined, {});
+    const noPolicy = await dispatch(defaultWithoutConfig, {}, fixture.linkedA);
+    assert.deepEqual(noPolicy.details.gate.checks, []);
+    assert.equal(noPolicy.details.gate.verdict, "unverified");
+    assert.deepEqual(warnings, []);
+
+    const defaultWithConfigHome = join(root, "default-with-config");
+    process.env.HOME = defaultWithConfigHome;
+    process.env.PI_CODING_AGENT_DIR = join(root, "empty-custom-agent");
+    writeConfig(join(defaultWithConfigHome, ".pi", "agent"), { maxSubagentSpawnsPerRun: 1, ...gatePolicy });
+    const isolatedParent = makeParent(undefined, {});
+    const isolatedRun = await dispatch(isolatedParent, {}, fixture.linkedA);
+    assert.deepEqual(isolatedRun.details.gate.checks, []);
+    assert.equal(isolatedRun.details.gate.verdict, "unverified");
+    const worker = await dispatch(isolatedParent, { subagent_type: "worker" }, fixture.linkedA);
+    assert.equal(worker.details.status, "completed");
+    assert.deepEqual(warnings, []);
+  } finally {
+    console.warn = originalWarn;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   }
 });
