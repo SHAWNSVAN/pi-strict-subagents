@@ -457,6 +457,21 @@ export function validateRunnerWorkspace(cwd: unknown): string {
   return cwd as string;
 }
 
+function validateRunnerInvocationOptions(params: Record<string, unknown>): void {
+  if (params.isolation !== undefined && params.isolation !== "off") {
+    throw new Error(
+      'runner rejects isolation because it can move execution out of the caller-supplied linked worktree; ' +
+      'omit isolation or pass "off" so execution, gate, and lease stay in that worktree.',
+    );
+  }
+  if (params.schedule !== undefined) {
+    throw new Error(
+      "runner rejects schedule because delayed execution is incompatible with the worktree lease and immediate gate; " +
+      "omit schedule and dispatch the runner now.",
+    );
+  }
+}
+
 async function runGit(cwd: string, args: string[], signal?: AbortSignal, context?: string): Promise<string> {
   const result = await runCommandBoundary("git", args, { cwd, signal });
   const label = `${context ? `${context}: ` : ""}git ${args.join(" ")} failed in ${cwd}`;
@@ -1883,7 +1898,10 @@ export function createSubagentsFacade(
           }
           routedParams.subagent_type = validateRunType(routedParams.subagent_type);
           validateRunPrompt(routedParams.prompt);
-          if (routedParams.subagent_type === "runner") validateRunnerWorkspace(ctx?.cwd);
+          if (routedParams.subagent_type === "runner") {
+            validateRunnerInvocationOptions(routedParams);
+            validateRunnerWorkspace(ctx?.cwd);
+          }
           if (Object.prototype.hasOwnProperty.call(routedParams, "checks")) {
             if (routedParams.subagent_type !== "runner") {
               throw new Error("subagent checks are runner-only; remove checks from non-runner runs.");

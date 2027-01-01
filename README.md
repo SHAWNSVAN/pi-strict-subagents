@@ -34,7 +34,7 @@ Do not install upstream or another pi-subagents wrapper alongside this package; 
 - Pi `>=1.1.0`.
 - Node.js `>=22.19.0`.
 - `researcher` uses the configured web tool allowlist for web lookup. If no matching web tool is available, it reports that web verification is impossible instead of inventing sources.
-- `runner` requires the active working directory to be inside a linked Git worktree. A main checkout or non-Git directory is rejected.
+- `runner` requires the active working directory to be inside a linked Git worktree. A main checkout or non-Git directory is rejected, as are upstream `isolation: "worktree"` and `schedule` options so execution, gate checks, and the worktree lease stay in the same worktree.
 
 ## Usage
 

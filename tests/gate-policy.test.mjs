@@ -4,7 +4,7 @@ import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -292,6 +292,39 @@ test("runner rejects unknown, raw-command, legacy gate, non-runner, and invalid 
 
     const exhausted = await rejection(dispatch(parent, {}, fixture.linkedA));
     assert.match(exhausted.message, /spawn budget exhausted/);
+  } finally {
+    home.restore();
+  }
+});
+
+test("runner rejects isolation and delayed scheduling before admission and leaves no lease or budget", async () => {
+  const fixture = createFixture();
+  const marker = join(fixture.root, "forbidden-gate.txt");
+  const home = isolateHome({
+    maxSubagentSpawnsPerRun: 1,
+    runnerGates: {
+      [fixture.commonDir]: {
+        defaults: ["test"],
+        checks: { test: `node -e "require('fs').writeFileSync('${marker}','1')"` },
+      },
+    },
+  });
+  try {
+    const parent = makeParent(undefined, {});
+    for (const forbidden of [
+      { input: JSON.stringify({ isolation: "worktree" }) },
+      { input: JSON.stringify({ schedule: "+5m" }), run_in_background: true },
+    ]) {
+      const error = await rejection(dispatch(parent, forbidden, fixture.linkedA));
+      assert.match(error.message, /runner.*(?:isolation|schedule)/i);
+    }
+    assert.equal(parent.calls.length, 0);
+    assert.equal(existsSync(marker), false);
+
+    const accepted = await dispatch(parent, {}, fixture.linkedA);
+    assert.equal(accepted.details.gate.verdict, "passed");
+    assert.equal(parent.calls.length, 1);
+    assert.equal(existsSync(marker), true);
   } finally {
     home.restore();
   }

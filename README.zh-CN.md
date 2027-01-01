@@ -34,7 +34,7 @@ pi install .
 - Pi `>=1.1.0`。
 - Node.js `>=22.19.0`。
 - `researcher` 进行 web 查询时使用已配置的 web 工具允许列表。没有匹配的 web 工具时，它会明确报告无法进行 web 验证，不会编造来源。
-- `runner` 要求当前工作目录位于链接 Git worktree 中；主 checkout 或非 Git 目录会被拒绝。
+- `runner` 要求当前工作目录位于链接 Git worktree 中；主 checkout 或非 Git 目录会被拒绝，上游的 `isolation: "worktree"` 与 `schedule` 选项也会被拒绝，以确保执行、gate 检查和 worktree 租约位于同一工作树。
 
 ## 用法
 

@@ -699,6 +699,60 @@ test("validates and routes against the real pinned upstream schemas", async () =
   }
 });
 
+test("runner rejects isolation and explicitly enabled schedule against the real pinned upstream schema", async () => {
+  const root = mkdtempSync(join(tmpdir(), "subagents-lean-real-runner-"));
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const calls = [];
+  const registered = new Map();
+  const { default: realUpstream } = await jiti.import("@tintinweb/pi-subagents/src/index.ts");
+  const stubExecute = (pi) => realUpstream(new Proxy(pi, {
+    get(target, key) {
+      if (key !== "registerTool") return target[key];
+      return (tool) => {
+        registered.set(tool.name, tool);
+        return target.registerTool({
+          ...tool,
+          async execute(_callId, params) {
+            calls.push({ name: tool.name, params });
+            return { content: [{ type: "text", text: tool.name }], details: {} };
+          },
+        });
+      };
+    },
+  }));
+  try {
+    writeFileSync(join(root, "subagents.json"), JSON.stringify({ schedulingEnabled: true, worktreeIsolation: true }));
+    process.env.PI_CODING_AGENT_DIR = root;
+    const linked = makeLinkedWorktree();
+    const pi = makePi();
+    createSubagentsFacade(stubExecute)(pi);
+    const facade = pi.tools[0];
+    const run = (params) => facade.execute("call-real-runner", {
+      op: "run", prompt: "Run tests", description: "run tests", subagent_type: "runner", ...params,
+    }, undefined, undefined, { cwd: linked });
+
+    assert.ok(registered.get("Agent").parameters.properties.schedule);
+    assert.ok(registered.get("Agent").parameters.properties.isolation);
+    await assert.rejects(
+      run({ input: JSON.stringify({ schedule: "+5m" }), run_in_background: true }),
+      /runner rejects schedule/i,
+    );
+    await assert.rejects(
+      run({ input: JSON.stringify({ isolation: "worktree" }) }),
+      /runner rejects isolation/i,
+    );
+    assert.equal(calls.length, 0);
+
+    await run({ input: JSON.stringify({ isolation: "off" }) });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params.isolation, "off");
+  } finally {
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("delegation policy: fresh context, no resume, foreground runs free their slot", async () => {
   const calls = [];
   const pi = makePi();
